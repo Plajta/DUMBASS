@@ -1,0 +1,89 @@
+/* ── Sidebar container ── */
+section[data-testid="stSidebar"] {
+    background-color: #0A0A0A;
+    border-right: 1px solid #222;
+    font-family: 'Inter', sans-serif;
+}
+
+section[data-testid="stSidebar"]>div:first-child {
+    background-color: #0A0A0A;
+    padding: 1.5rem 1.2rem;
+}
+
+/* Heading */
+.sidebar-heading {
+    color: #EDEDED;
+    font-size: 0.95rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    border-bottom: 1px solid #222;
+    padding-bottom: 0.6rem;
+    margin-bottom: 0.8rem;
+}
+
+/* Hint text */
+.sidebar-hint {
+    color: #555;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    margin-bottom: 1rem;
+}
+
+/* Area count label */
+.sidebar-label {
+    color: #888;
+    font-size: 0.78rem;
+    font-weight: 500;
+    margin-bottom: 0.5rem;
+}
+
+/* Empty state */
+.sidebar-empty {
+    color: #333;
+    font-size: 0.8rem;
+    font-style: italic;
+    padding: 1rem 0;
+}
+
+/* Code block (GeoJSON output) */
+section[data-testid="stSidebar"] pre {
+    background-color: #000 !important;
+    border: 1px solid #222 !important;
+    border-radius: 8px !important;
+    color: #888 !important;
+    font-size: 0.72rem !important;
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+/* Download button */
+section[data-testid="stSidebar"] .stDownloadButton>button {
+    width: 100%;
+    background-color: #EDEDED;
+    color: #000;
+    font-family: 'Inter', sans-serif;
+    font-weight: 600;
+    font-size: 0.8rem;
+    border: none;
+    padding: 0.55rem 1rem;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+section[data-testid="stSidebar"] .stDownloadButton>button:hover {
+    background-color: #fff;
+    transform: scale(1.02);
+    box-shadow: 0 0 15px rgba(255, 255, 255, 0.12);
+}
+
+/* ── Collapse button ── */
+button[data-testid="stSidebarCollapseButton"] {
+    color: #555 !important;
+    background: transparent !important;
+    border: none !important;
+}
+
+button[data-testid="stSidebarCollapseButton"]:hover {
+    color: #EDEDED !important;
+}

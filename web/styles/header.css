@@ -1,0 +1,56 @@
+/* ── Header row ── */
+.stColumns:first-of-type {
+    background-color: rgba(10, 10, 10, 0.8);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid #222;
+    padding: 0.25rem 1rem !important;
+    margin: 0;
+    align-items: center;
+}
+
+/* Search text input */
+.stColumns:first-of-type .stTextInput input {
+    background: #000;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 0.35rem 0.7rem;
+    color: #EDEDED;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.8rem;
+    outline: none;
+    transition: border-color 0.2s ease;
+}
+
+.stColumns:first-of-type .stTextInput input::placeholder {
+    color: #555;
+}
+
+.stColumns:first-of-type .stTextInput input:focus {
+    border-color: #555;
+    box-shadow: none;
+}
+
+/* Title text */
+.header-title {
+    color: #EDEDED;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.95rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+}
+
+/* Search results dropdown */
+.stSelectbox>div>div {
+    background: #0A0A0A;
+    border: 1px solid #222;
+    border-radius: 8px;
+    color: #EDEDED;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.8rem;
+}
+
+.stSelectbox [data-baseweb="select"] {
+    background: #0A0A0A;
+}
