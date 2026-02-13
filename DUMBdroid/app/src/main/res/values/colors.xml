@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#2196F3</color> <!-- Material Blue -->
+    <color name="colorPrimaryDark">#1976D2</color>
+    <color name="colorAccent">#64FFDA</color> <!-- Teal/Cyan -->
+    <color name="background">#121212</color> <!-- Dark Background -->
+    <color name="surface">#1E1E1E</color> <!-- Slightly lighter surface -->
+    <color name="textPrimary">#FFFFFF</color>
+    <color name="textSecondary">#B0B0B0</color>
+    <color name="bubble_me">#2196F3</color>
+    <color name="bubble_other">#333333</color>
+</resources>
