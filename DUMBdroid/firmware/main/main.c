@@ -1,431 +1,565 @@
-#include <stdio.h>
-#include <string.h>
+/*
+ * ESP32-S3 BLE Mesh Node
+ * ──────────────────────────────────────────────────────────────
+ * Compatible with the DUMBdroid Android app.
+ *
+ * Protocol v3 (matches BleMeshManager.kt serialization):
+ *   ID(36) | Timestamp(8) | Urgency(1) |
+ *   SenderIdLen(1) | SenderId(N) |
+ *   SenderNameLen(1) | SenderName(M) |
+ *   Content(rest)
+ *
+ * Architecture:
+ *   - GATT Server: phones connect to us and write messages.
+ *   - On each incoming connection we ALSO discover the phone's
+ *     GATT service (same UUID) and write back on that same link.
+ *   - Scanning + outbound connections for devices that don't
+ *     connect to us first.
+ *   - Every received message is deduped and relayed to all peers.
+ */
+
 #include "esp_log.h"
-#include "esp_random.h"
-#include "nvs_flash.h"
 #include "esp_nimble_hci.h"
-#include "nimble/nimble_port.h"
-#include "nimble/nimble_port_freertos.h"
-#include "host/ble_hs.h"
-#include "host/util/util.h"
-#include "host/ble_gap.h"
-#include "services/gap/ble_svc_gap.h"
-#include "services/gatt/ble_svc_gatt.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "host/ble_gap.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "nvs_flash.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include <stdio.h>
+#include <string.h>
 
 #define TAG "BLE_Mesh"
 
-// ─── UUIDs (must match Android app) ────────────────────────────
-// Service: 0x180D (Heart Rate - standard 16-bit UUID)
-// Char:    0x2A37 (Heart Rate Measurement - standard 16-bit UUID)
-// Android advertises these as 16-bit UUIDs, so we use both forms.
+/* ── UUIDs (same as Android) ─────────────────────────────────── */
 static const ble_uuid16_t mesh_svc_uuid16 = BLE_UUID16_INIT(0x180D);
 static const ble_uuid16_t mesh_chr_uuid16 = BLE_UUID16_INIT(0x2A37);
 
-// 128-bit versions (for GATT service registration)
-static const ble_uuid128_t mesh_svc_uuid =
-    BLE_UUID128_INIT(0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
-                     0x00, 0x10, 0x00, 0x00, 0x0D, 0x18, 0x00, 0x00);
+static const ble_uuid128_t mesh_svc_uuid128 =
+    BLE_UUID128_INIT(0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10,
+                     0x00, 0x00, 0x0D, 0x18, 0x00, 0x00);
+static const ble_uuid128_t mesh_chr_uuid128 =
+    BLE_UUID128_INIT(0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10,
+                     0x00, 0x00, 0x37, 0x2A, 0x00, 0x00);
 
-static const ble_uuid128_t mesh_chr_uuid =
-    BLE_UUID128_INIT(0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
-                     0x00, 0x10, 0x00, 0x00, 0x37, 0x2A, 0x00, 0x00);
-
-// ─── State ─────────────────────────────────────────────────────
-static uint16_t server_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t server_val_handle;
-static uint8_t own_addr_type;
-
-// Client-side state (when we connect to the Android app's GATT server)
-#define MAX_PEERS 4
+/* ── Peer tracking ───────────────────────────────────────────── */
+#define MAX_PEERS 6
 typedef struct {
-    uint16_t conn_handle;
-    uint16_t chr_val_handle; // discovered characteristic handle on remote
-    bool ready;              // services discovered + chr found
+  uint16_t conn_handle;
+  uint16_t chr_val_handle; /* remote characteristic to write to */
+  bool ready;              /* discovery done, can write */
+  bool is_outbound;        /* true = we initiated, false = they connected */
+  uint8_t addr[6];         /* peer BLE address for dedup */
 } peer_t;
+
 static peer_t peers[MAX_PEERS];
 static int peer_count = 0;
+static uint16_t server_val_handle; /* our own characteristic handle */
+static uint8_t own_addr_type;
 
 static const char *SENDER_ID = "ESP32-NODE";
+static const char *SENDER_NAME = "ESP32";
 
-// ─── Simple UUID generator (pseudo-random) ─────────────────────
-static void generate_uuid_str(char *out) {
-    // Format: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
-    uint8_t raw[16];
-    for (int i = 0; i < 16; i++) raw[i] = (uint8_t)(esp_random() & 0xFF);
-    raw[6] = (raw[6] & 0x0F) | 0x40; // version 4
-    raw[8] = (raw[8] & 0x3F) | 0x80; // variant
-    snprintf(out, 37,
-        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-        raw[0],raw[1],raw[2],raw[3], raw[4],raw[5], raw[6],raw[7],
-        raw[8],raw[9], raw[10],raw[11],raw[12],raw[13],raw[14],raw[15]);
+/* ── Dedup cache ─────────────────────────────────────────────── */
+#define MSG_ID_LEN 36
+#define CACHE_SIZE 64
+static char seen_ids[CACHE_SIZE][MSG_ID_LEN + 1];
+static int cache_idx = 0;
+
+static bool msg_seen(const char *id) {
+  for (int i = 0; i < CACHE_SIZE; i++)
+    if (strncmp(seen_ids[i], id, MSG_ID_LEN) == 0)
+      return true;
+  return false;
+}
+static void msg_mark(const char *id) {
+  strncpy(seen_ids[cache_idx], id, MSG_ID_LEN);
+  seen_ids[cache_idx][MSG_ID_LEN] = '\0';
+  cache_idx = (cache_idx + 1) % CACHE_SIZE;
 }
 
-// ─── Serialize a message in the Android app's format ───────────
-// Format: ID(36 bytes) | SenderLen(1 byte) | Sender(N bytes) | Content(M bytes)
-static int build_mesh_packet(const char *content, uint8_t *out, size_t out_max) {
-    char uuid[37];
-    generate_uuid_str(uuid);
-
-    size_t sender_len = strlen(SENDER_ID);
-    size_t content_len = strlen(content);
-    size_t total = 36 + 1 + sender_len + content_len;
-
-    if (total > out_max) return -1;
-
-    memcpy(out, uuid, 36);                    // ID (36 bytes)
-    out[36] = (uint8_t)sender_len;            // SenderLen (1 byte)
-    memcpy(out + 37, SENDER_ID, sender_len);  // Sender
-    memcpy(out + 37 + sender_len, content, content_len); // Content
-    return (int)total;
+/* ── Helpers ─────────────────────────────────────────────────── */
+static void generate_uuid(char *out) {
+  uint8_t r[16];
+  for (int i = 0; i < 16; i++)
+    r[i] = (uint8_t)(esp_random() & 0xFF);
+  r[6] = (r[6] & 0x0F) | 0x40;
+  r[8] = (r[8] & 0x3F) | 0x80;
+  snprintf(
+      out, 37,
+      "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+      r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
+      r[12], r[13], r[14], r[15]);
 }
 
-// ─── GATT Server (receives writes from Android app) ────────────
-static int gatt_access_cb(uint16_t conn_h, uint16_t attr_handle,
-                           struct ble_gatt_access_ctxt *ctxt, void *arg)
-{
-    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
-        uint8_t buf[512];
-        if (len > sizeof(buf)) len = sizeof(buf);
-        os_mbuf_copydata(ctxt->om, 0, len, buf);
+static void write_be64(uint8_t *dst, uint64_t v) {
+  for (int i = 7; i >= 0; i--) {
+    dst[i] = (uint8_t)(v & 0xFF);
+    v >>= 8;
+  }
+}
 
-        // Parse using the same format
-        if (len > 37) {
-            char msg_id[37];
-            memcpy(msg_id, buf, 36);
-            msg_id[36] = '\0';
+/* Clock sync: calibrated when we receive a message from a phone */
+static int64_t time_offset = COMPILE_TIME_SEC * 1000LL; /* set at build time */
+static bool time_synced = false;
 
-            uint8_t sender_len = buf[36];
-            if (37 + sender_len <= len) {
-                char sender[64] = {0};
-                memcpy(sender, buf + 37, sender_len > 63 ? 63 : sender_len);
+static uint64_t now_millis(void) {
+  return (uint64_t)(time_offset + (int64_t)(esp_timer_get_time() / 1000ULL));
+}
 
-                int content_offset = 37 + sender_len;
-                int content_len = len - content_offset;
-                char content[256] = {0};
-                if (content_len > 0 && content_len < (int)sizeof(content)) {
-                    memcpy(content, buf + content_offset, content_len);
-                }
-                ESP_LOGI(TAG, "📩 MSG from [%s]: %s (id=%s)", sender, content, msg_id);
-            }
-        } else {
-            // Short/raw message
-            buf[len] = '\0';
-            ESP_LOGI(TAG, "📩 Raw data (%d bytes): %s", len, (char*)buf);
-        }
+static uint64_t read_be64(const uint8_t *p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++)
+    v = (v << 8) | p[i];
+  return v;
+}
+
+/* ── Peer management ─────────────────────────────────────────── */
+static peer_t *find_peer_by_conn(uint16_t conn_handle) {
+  for (int i = 0; i < peer_count; i++)
+    if (peers[i].conn_handle == conn_handle)
+      return &peers[i];
+  return NULL;
+}
+
+static peer_t *add_peer(uint16_t conn_handle, bool outbound) {
+  if (peer_count >= MAX_PEERS)
+    return NULL;
+  peer_t *p = &peers[peer_count++];
+  memset(p, 0, sizeof(*p));
+  p->conn_handle = conn_handle;
+  p->is_outbound = outbound;
+
+  struct ble_gap_conn_desc desc;
+  if (ble_gap_conn_find(conn_handle, &desc) == 0) {
+    memcpy(p->addr, desc.peer_ota_addr.val, 6);
+  }
+  return p;
+}
+
+static void remove_peer(uint16_t conn_handle) {
+  for (int i = 0; i < peer_count; i++) {
+    if (peers[i].conn_handle == conn_handle) {
+      peers[i] = peers[--peer_count];
+      return;
     }
-    return 0;
+  }
 }
 
-static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = &mesh_svc_uuid.u,
-        .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid = &mesh_chr_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-                .val_handle = &server_val_handle,
-            },
-            { 0 },
-        }
-    },
-    { 0 },
-};
+static bool addr_connected(const ble_addr_t *a) {
+  for (int i = 0; i < peer_count; i++) {
+    if (memcmp(peers[i].addr, a->val, 6) == 0)
+      return true;
+  }
+  return false;
+}
 
-// ─── Forward declarations ──────────────────────────────────────
-static int ble_gap_event_server(struct ble_gap_event *event, void *arg);
-static int ble_gap_event_client(struct ble_gap_event *event, void *arg);
+/* ── Write with response (Android requires WRITE, not WRITE_NO_RSP) ── */
+static int write_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                    struct ble_gatt_attr *attr, void *arg) {
+  if (error->status == 0)
+    ESP_LOGI(TAG, "✅ write OK conn=%d", conn_handle);
+  else if (error->status != 14)
+    ESP_LOGW(TAG, "❌ write_cb err=%d conn=%d", error->status, conn_handle);
+  return 0;
+}
+
+static void write_to_peer(peer_t *p, const uint8_t *data, int len) {
+  if (!p->ready || p->chr_val_handle == 0)
+    return;
+  ESP_LOGI(
+      TAG,
+      "  → writing %dB to conn=%d h=%d addr=%02x:%02x:%02x:%02x:%02x:%02x %s",
+      len, p->conn_handle, p->chr_val_handle, p->addr[5], p->addr[4],
+      p->addr[3], p->addr[2], p->addr[1], p->addr[0],
+      p->is_outbound ? "(outbound)" : "(inbound)");
+  int rc = ble_gattc_write_flat(p->conn_handle, p->chr_val_handle, data, len,
+                                write_cb, NULL);
+  if (rc != 0)
+    ESP_LOGW(TAG, "write rc=%d conn=%d", rc, p->conn_handle);
+}
+
+static void relay_to_peers(const uint8_t *pkt, int len) {
+  ESP_LOGI(TAG, "Relaying %dB to %d peers:", len, peer_count);
+  for (int i = 0; i < peer_count; i++)
+    write_to_peer(&peers[i], pkt, len);
+}
+
+/* ── Build v3 packet ─────────────────────────────────────────── */
+static int build_packet(const char *text, uint8_t urgency, uint8_t *out,
+                        size_t out_max) {
+  char uuid[37];
+  generate_uuid(uuid);
+  size_t id_len = strlen(SENDER_ID);
+  size_t name_len = strlen(SENDER_NAME);
+  size_t txt_len = strlen(text);
+  size_t total = 47 + id_len + name_len + txt_len;
+  if (total > out_max)
+    return -1;
+
+  uint8_t *p = out;
+  memcpy(p, uuid, 36);
+  p += 36;
+  write_be64(p, now_millis());
+  p += 8;
+  *p++ = urgency;
+  *p++ = (uint8_t)id_len;
+  memcpy(p, SENDER_ID, id_len);
+  p += id_len;
+  *p++ = (uint8_t)name_len;
+  memcpy(p, SENDER_NAME, name_len);
+  p += name_len;
+  memcpy(p, text, txt_len);
+  p += txt_len;
+  return (int)(p - out);
+}
+
+/* ── Parse incoming packet ───────────────────────────────────── */
+static void handle_incoming(const uint8_t *buf, uint16_t len) {
+  if (len < 37)
+    return;
+
+  char msg_id[37];
+  memcpy(msg_id, buf, 36);
+  msg_id[36] = '\0';
+  if (msg_seen(msg_id))
+    return;
+  msg_mark(msg_id);
+
+  int urgency = 0;
+  size_t pos = 36;
+  if (len >= 46) {
+    /* Extract timestamp and sync clock if valid */
+    uint64_t ts = read_be64(buf + pos);
+    pos += 8;
+    urgency = buf[pos++];
+    if (ts > 1577836800000ULL && ts < 2000000000000ULL && ts > now_millis()) {
+      time_offset = (int64_t)ts - (int64_t)(esp_timer_get_time() / 1000ULL);
+      time_synced = true;
+      ESP_LOGI(TAG, "⏰ Clock synced to %llu", (unsigned long long)ts);
+    }
+  }
+
+  uint8_t sid_len = (pos < len) ? buf[pos++] : 0;
+  char sender_id[65] = {0};
+  if (sid_len > 64)
+    sid_len = 64;
+  if (pos + sid_len <= len) {
+    memcpy(sender_id, buf + pos, sid_len);
+    pos += sid_len;
+  }
+
+  char sender_name[65] = {0};
+  if (pos < len) {
+    uint8_t sn_len = buf[pos++];
+    if (sn_len <= 64 && pos + sn_len <= len) {
+      memcpy(sender_name, buf + pos, sn_len);
+      pos += sn_len;
+    }
+  }
+
+  int c_len = (int)len - (int)pos;
+  char content[256] = {0};
+  if (c_len > 0 && c_len < (int)sizeof(content))
+    memcpy(content, buf + pos, c_len);
+
+  ESP_LOGI(TAG, "📩 [%s] urg=%d: %s", sender_name[0] ? sender_name : sender_id,
+           urgency, content);
+
+  relay_to_peers(buf, len);
+}
+
+/* ── Forward declarations ────────────────────────────────────── */
 static void start_advertising(void);
 static void start_scanning(void);
+static void discover_peer_service(uint16_t conn_handle);
 
-// ─── Advertising (so Android app can find us) ──────────────────
+/* ── GATT Server callback (phones write to us) ──────────────── */
+static int gatt_access_cb(uint16_t conn_h, uint16_t attr_h,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg) {
+  if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    uint8_t buf[512];
+    if (len > sizeof(buf))
+      len = sizeof(buf);
+    os_mbuf_copydata(ctxt->om, 0, len, buf);
+    handle_incoming(buf, len);
+  }
+  return 0;
+}
+
+static const struct ble_gatt_svc_def gatt_svcs[] = {
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY,
+     .uuid = &mesh_svc_uuid128.u,
+     .characteristics =
+         (struct ble_gatt_chr_def[]){
+             {
+                 .uuid = &mesh_chr_uuid128.u,
+                 .access_cb = gatt_access_cb,
+                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
+                          BLE_GATT_CHR_F_WRITE_NO_RSP,
+                 .val_handle = &server_val_handle,
+             },
+             {0},
+         }},
+    {0},
+};
+
+/* ── Service discovery on a connection ───────────────────────── */
+static int on_chr_disc(uint16_t ch, const struct ble_gatt_error *e,
+                       const struct ble_gatt_chr *chr, void *arg) {
+  if (e->status == 0 && chr) {
+    /* Match either 16-bit or 128-bit form */
+    if (ble_uuid_cmp(&chr->uuid.u, &mesh_chr_uuid16.u) == 0 ||
+        ble_uuid_cmp(&chr->uuid.u, &mesh_chr_uuid128.u) == 0) {
+      peer_t *p = find_peer_by_conn(ch);
+      if (p) {
+        p->chr_val_handle = chr->val_handle;
+        p->ready = true;
+        ESP_LOGI(TAG, "✅ chr h=%d on conn=%d → ready", chr->val_handle, ch);
+      }
+    }
+  }
+  return 0;
+}
+
+static int on_svc_disc(uint16_t ch, const struct ble_gatt_error *e,
+                       const struct ble_gatt_svc *svc, void *arg) {
+  if (e->status == 0 && svc) {
+    ESP_LOGI(TAG, "✅ svc found on conn=%d, discovering chrs...", ch);
+    ble_gattc_disc_all_chrs(ch, svc->start_handle, svc->end_handle, on_chr_disc,
+                            NULL);
+  }
+  if (e->status == BLE_HS_EDONE) {
+    peer_t *p = find_peer_by_conn(ch);
+    if (p && !p->ready) {
+      ESP_LOGW(TAG, "svc disc done, chr not found on conn=%d", ch);
+    }
+  }
+  return 0;
+}
+
+static void discover_peer_service(uint16_t conn_handle) {
+  ESP_LOGI(TAG, "🔍 Discovering svc on conn=%d...", conn_handle);
+  int rc = ble_gattc_disc_svc_by_uuid(conn_handle, &mesh_svc_uuid16.u,
+                                      on_svc_disc, NULL);
+  if (rc != 0) {
+    /* Try 128-bit UUID */
+    rc = ble_gattc_disc_svc_by_uuid(conn_handle, &mesh_svc_uuid128.u,
+                                    on_svc_disc, NULL);
+  }
+  if (rc != 0)
+    ESP_LOGW(TAG, "disc_svc rc=%d conn=%d", rc, conn_handle);
+}
+
+/* ── MTU exchange callback — triggers service discovery ──────── */
+static int on_mtu_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                     uint16_t mtu, void *arg) {
+  ESP_LOGI(TAG, "MTU exchanged conn=%d mtu=%d status=%d", conn_handle, mtu,
+           error ? error->status : -1);
+  /* Now that MTU is negotiated, discover the remote's service */
+  discover_peer_service(conn_handle);
+  return 0;
+}
+
+/* ── Unified GAP event handler ───────────────────────────────── */
+static int gap_event(struct ble_gap_event *e, void *arg);
+
+/* ── Advertising ─────────────────────────────────────────────── */
 static void start_advertising(void) {
-    struct ble_gap_adv_params adv_params = {0};
-    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+  struct ble_hs_adv_fields f = {0};
+  f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+  f.uuids16 = (ble_uuid16_t[]){mesh_svc_uuid16};
+  f.num_uuids16 = 1;
+  f.uuids16_is_complete = 1;
+  ble_gap_adv_set_fields(&f);
 
-    // Set advertising data with 16-bit service UUID (matches how Android advertises)
-    struct ble_hs_adv_fields fields = {0};
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.uuids16 = (ble_uuid16_t[]){ mesh_svc_uuid16 };
-    fields.num_uuids16 = 1;
-    fields.uuids16_is_complete = 1;
+  struct ble_hs_adv_fields rsp = {0};
+  rsp.name = (uint8_t *)ble_svc_gap_device_name();
+  rsp.name_len = strlen(ble_svc_gap_device_name());
+  rsp.name_is_complete = 1;
+  ble_gap_adv_rsp_set_fields(&rsp);
 
-    ble_gap_adv_set_fields(&fields);
+  struct ble_gap_adv_params ap = {0};
+  ap.conn_mode = BLE_GAP_CONN_MODE_UND;
+  ap.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
-    // Put device name in scan response data
-    struct ble_hs_adv_fields rsp_fields = {0};
-    rsp_fields.name = (uint8_t *)ble_svc_gap_device_name();
-    rsp_fields.name_len = strlen(ble_svc_gap_device_name());
-    rsp_fields.name_is_complete = 1;
-    ble_gap_adv_rsp_set_fields(&rsp_fields);
-
-    int rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER,
-                                &adv_params, ble_gap_event_server, NULL);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Adv start failed; rc=%d", rc);
-    } else {
-        ESP_LOGI(TAG, "✅ Advertising started");
-    }
+  int rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &ap,
+                             gap_event, NULL);
+  if (rc && rc != BLE_HS_EALREADY)
+    ESP_LOGE(TAG, "adv rc=%d", rc);
 }
 
-// ─── Scanning (to find Android app's GATT server) ──────────────
+/* ── Scanning ────────────────────────────────────────────────── */
+static bool has_mesh_svc(const struct ble_hs_adv_fields *f) {
+  for (int i = 0; i < f->num_uuids16; i++)
+    if (ble_uuid_cmp(&f->uuids16[i].u, &mesh_svc_uuid16.u) == 0)
+      return true;
+  for (int i = 0; i < f->num_uuids128; i++)
+    if (ble_uuid_cmp(&f->uuids128[i].u, &mesh_svc_uuid128.u) == 0)
+      return true;
+  return false;
+}
+
 static void start_scanning(void) {
-    struct ble_gap_disc_params disc_params = {0};
-    disc_params.filter_duplicates = 1;
-    disc_params.passive = 0;  // active scan
-    disc_params.itvl = 0;     // defaults
-    disc_params.window = 0;
+  struct ble_gap_disc_params dp = {0};
+  dp.filter_duplicates = 1;
+  dp.passive = 0;
+  int rc = ble_gap_disc(own_addr_type, 8000, &dp, gap_event, NULL);
+  if (rc && rc != BLE_HS_EALREADY)
+    ESP_LOGE(TAG, "scan rc=%d", rc);
+}
 
-    int rc = ble_gap_disc(own_addr_type, 10000, &disc_params,
-                          ble_gap_event_client, NULL);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Scan start failed; rc=%d", rc);
+/* ── Unified GAP handler ─────────────────────────────────────── */
+static int gap_event(struct ble_gap_event *e, void *arg) {
+  switch (e->type) {
+
+  /* ---- A device discovered during scanning ---- */
+  case BLE_GAP_EVENT_DISC: {
+    struct ble_hs_adv_fields f;
+    if (ble_hs_adv_parse_fields(&f, e->disc.data, e->disc.length_data))
+      break;
+    if (!has_mesh_svc(&f))
+      break;
+    if (addr_connected(&e->disc.addr))
+      break;
+
+    ESP_LOGI(TAG, "🎯 Found mesh peer, connecting...");
+    ble_gap_disc_cancel();
+    ble_gap_connect(own_addr_type, &e->disc.addr, 10000, NULL, gap_event, NULL);
+    break;
+  }
+
+  /* ---- Connection established (either direction) ---- */
+  case BLE_GAP_EVENT_CONNECT: {
+    if (e->connect.status != 0) {
+      ESP_LOGW(TAG, "Connect failed status=%d", e->connect.status);
+      start_advertising();
+      start_scanning();
+      break;
+    }
+
+    uint16_t ch = e->connect.conn_handle;
+    struct ble_gap_conn_desc desc;
+    ble_gap_conn_find(ch, &desc);
+    bool we_are_central = (desc.role == BLE_GAP_ROLE_MASTER);
+
+    ESP_LOGI(TAG, "🔗 conn=%d role=%s addr=%02x:%02x:%02x:%02x:%02x:%02x", ch,
+             we_are_central ? "central" : "peripheral",
+             desc.peer_ota_addr.val[5], desc.peer_ota_addr.val[4],
+             desc.peer_ota_addr.val[3], desc.peer_ota_addr.val[2],
+             desc.peer_ota_addr.val[1], desc.peer_ota_addr.val[0]);
+
+    if (!addr_connected(&desc.peer_ota_addr)) {
+      peer_t *p = add_peer(ch, we_are_central);
+      if (p) {
+        /* Request larger MTU — discovery will be triggered from
+           the MTU callback (on_mtu_cb) or from BLE_GAP_EVENT_MTU */
+        ble_att_set_preferred_mtu(512);
+        int rc = ble_gattc_exchange_mtu(ch, on_mtu_cb, NULL);
+        if (rc != 0) {
+          ESP_LOGW(TAG, "exchange_mtu rc=%d, discovering directly", rc);
+          discover_peer_service(ch);
+        }
+      }
     } else {
-        ESP_LOGI(TAG, "🔍 Scanning started...");
-    }
-}
-
-// ─── Check if scan result has our mesh service UUID ────────────
-static bool has_mesh_service(const struct ble_hs_adv_fields *fields) {
-    // Check 16-bit UUIDs (Android typically advertises standard UUIDs as 16-bit)
-    for (int i = 0; i < fields->num_uuids16; i++) {
-        if (ble_uuid_cmp(&fields->uuids16[i].u, &mesh_svc_uuid16.u) == 0) {
-            return true;
-        }
-    }
-    // Also check 128-bit UUIDs (in case another ESP32 advertises as 128-bit)
-    for (int i = 0; i < fields->num_uuids128; i++) {
-        if (ble_uuid_cmp(&fields->uuids128[i].u, &mesh_svc_uuid.u) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// ─── Check if already connected to this address ────────────────
-static bool already_connected(const ble_addr_t *addr) {
-    for (int i = 0; i < peer_count; i++) {
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(peers[i].conn_handle, &desc) == 0) {
-            if (memcmp(&desc.peer_ota_addr, addr, sizeof(ble_addr_t)) == 0) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// ─── GATT client: discover services on remote ──────────────────
-static int on_chr_discovered(uint16_t conn_handle,
-                             const struct ble_gatt_error *error,
-                             const struct ble_gatt_chr *chr, void *arg);
-static int on_svc_discovered(uint16_t conn_handle,
-                             const struct ble_gatt_error *error,
-                             const struct ble_gatt_svc *service, void *arg) {
-    if (error->status == 0 && service != NULL) {
-        ESP_LOGI(TAG, "Service found on conn=%d, discovering chars...", conn_handle);
-        ble_gattc_disc_all_chrs(conn_handle,
-                                service->start_handle, service->end_handle,
-                                on_chr_discovered, NULL);
-    } else if (error->status == BLE_HS_EDONE) {
-        ESP_LOGI(TAG, "Service discovery done on conn=%d", conn_handle);
-    }
-    return 0;
-}
-
-static int on_chr_discovered(uint16_t conn_handle,
-                             const struct ble_gatt_error *error,
-                             const struct ble_gatt_chr *chr, void *arg) {
-    if (error->status == 0 && chr != NULL) {
-        if (ble_uuid_cmp(&chr->uuid.u, &mesh_chr_uuid16.u) == 0 ||
-            ble_uuid_cmp(&chr->uuid.u, &mesh_chr_uuid.u) == 0) {
-            ESP_LOGI(TAG, "✅ Mesh characteristic found! handle=%d", chr->val_handle);
-            for (int i = 0; i < peer_count; i++) {
-                if (peers[i].conn_handle == conn_handle) {
-                    peers[i].chr_val_handle = chr->val_handle;
-                    peers[i].ready = true;
-                    break;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-// ─── GAP event handler for CLIENT connections (scan + connect) ─
-static int ble_gap_event_client(struct ble_gap_event *event, void *arg) {
-    switch (event->type) {
-    case BLE_GAP_EVENT_DISC: {
-        // Check if this device advertises our mesh service
-        struct ble_hs_adv_fields fields;
-        int rc = ble_hs_adv_parse_fields(&fields, event->disc.data,
-                                          event->disc.length_data);
-        if (rc != 0) break;
-
-        if (has_mesh_service(&fields) && !already_connected(&event->disc.addr)) {
-            ESP_LOGI(TAG, "🎯 Found mesh peer! Connecting...");
-            ble_gap_disc_cancel(); // stop scanning before connecting
-            ble_gap_connect(own_addr_type, &event->disc.addr, 10000,
-                            NULL, ble_gap_event_client, NULL);
-        }
-        break;
-    }
-    case BLE_GAP_EVENT_CONNECT: {
-        if (event->connect.status == 0) {
-            uint16_t ch = event->connect.conn_handle;
-            ESP_LOGI(TAG, "🔗 Connected as client; conn=%d", ch);
-            if (peer_count < MAX_PEERS) {
-                peers[peer_count].conn_handle = ch;
-                peers[peer_count].chr_val_handle = 0;
-                peers[peer_count].ready = false;
-                peer_count++;
-            }
-            // Discover services (try 16-bit UUID first, as Android uses it)
-            ble_gattc_disc_svc_by_uuid(ch, &mesh_svc_uuid16.u,
-                                        on_svc_discovered, NULL);
-        } else {
-            ESP_LOGW(TAG, "Client connect failed; status=%d", event->connect.status);
-        }
-        // restart scanning for more peers
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        start_scanning();
-        break;
-    }
-    case BLE_GAP_EVENT_DISCONNECT: {
-        uint16_t ch = event->disconnect.conn.conn_handle;
-        ESP_LOGW(TAG, "Client disconnected; conn=%d", ch);
-        // Remove from peers
-        for (int i = 0; i < peer_count; i++) {
-            if (peers[i].conn_handle == ch) {
-                peers[i] = peers[peer_count - 1];
-                peer_count--;
-                break;
-            }
-        }
-        // restart scanning
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        start_scanning();
-        break;
-    }
-    case BLE_GAP_EVENT_DISC_COMPLETE:
-        ESP_LOGI(TAG, "Scan complete, restarting...");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        start_scanning();
-        break;
-    default:
-        break;
-    }
-    return 0;
-}
-
-// ─── GAP event handler for SERVER connections (advertising) ────
-static int ble_gap_event_server(struct ble_gap_event *event, void *arg) {
-    switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
-            server_conn_handle = event->connect.conn_handle;
-            ESP_LOGI(TAG, "📱 App connected to our server; conn=%d", server_conn_handle);
-        }
-        // Restart advertising for more connections
-        start_advertising();
-        break;
-    case BLE_GAP_EVENT_DISCONNECT:
-        ESP_LOGW(TAG, "📱 App disconnected from server");
-        server_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        start_advertising();
-        break;
-    default:
-        break;
-    }
-    return 0;
-}
-
-// ─── Write a mesh packet to a peer's GATT server ──────────────
-static void write_to_peer(peer_t *peer, const uint8_t *data, int len) {
-    if (!peer->ready || peer->chr_val_handle == 0) return;
-
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
-    if (om == NULL) {
-        ESP_LOGE(TAG, "Failed to allocate mbuf for write");
-        return;
+      ESP_LOGI(TAG, "Duplicate addr, terminating conn=%d", ch);
+      ble_gap_terminate(ch, BLE_ERR_REM_USER_CONN_TERM);
     }
 
-    int rc = ble_gattc_write_no_rsp_flat(peer->conn_handle,
-                                          peer->chr_val_handle,
-                                          data, len);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "Write to peer failed; rc=%d", rc);
-    }
-}
-
-// ─── Task: periodically send messages to connected peers ───────
-static void mesh_send_task(void *arg) {
-    int counter = 0;
-    vTaskDelay(pdMS_TO_TICKS(5000)); // Wait for connections to establish
-
-    while (1) {
-        if (peer_count > 0) {
-            char content[64];
-            snprintf(content, sizeof(content), "Hello from ESP32! #%d", counter++);
-
-            uint8_t packet[256];
-            int pkt_len = build_mesh_packet(content, packet, sizeof(packet));
-
-            if (pkt_len > 0) {
-                ESP_LOGI(TAG, "📤 Sending: %s (to %d peers)", content, peer_count);
-                for (int i = 0; i < peer_count; i++) {
-                    write_to_peer(&peers[i], packet, pkt_len);
-                }
-            }
-        } else {
-            ESP_LOGI(TAG, "⏳ No peers connected yet...");
-        }
-        vTaskDelay(pdMS_TO_TICKS(5000)); // Send every 5 seconds
-    }
-}
-
-// ─── NimBLE sync callback ──────────────────────────────────────
-static void ble_app_on_sync(void) {
-    int rc = ble_hs_id_infer_auto(0, &own_addr_type);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Error determining address type; rc=%d", rc);
-        return;
-    }
-
-    ble_svc_gap_device_name_set("ESP32-MESH");
-
-    // Start both server (advertising) and client (scanning)
     start_advertising();
     start_scanning();
+    break;
+  }
+
+  /* ---- Disconnection ---- */
+  case BLE_GAP_EVENT_DISCONNECT: {
+    uint16_t ch = e->disconnect.conn.conn_handle;
+    ESP_LOGW(TAG, "❌ disc conn=%d reason=%d", ch, e->disconnect.reason);
+    remove_peer(ch);
+    start_advertising();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    start_scanning();
+    break;
+  }
+
+  /* ---- Scan complete ---- */
+  case BLE_GAP_EVENT_DISC_COMPLETE:
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    start_scanning();
+    break;
+
+  default:
+    break;
+  }
+  return 0;
 }
 
-static void host_task(void *param) {
-    nimble_port_run();
-    nimble_port_freertos_deinit();
+/* ── Periodic hello ──────────────────────────────────────────── */
+static void send_task(void *arg) {
+  int n = 0;
+  vTaskDelay(pdMS_TO_TICKS(8000));
+  while (1) {
+    int ready = 0;
+    for (int i = 0; i < peer_count; i++)
+      if (peers[i].ready)
+        ready++;
+
+    if (ready > 0) {
+      char txt[64];
+      snprintf(txt, sizeof(txt), "Hello from ESP32! #%d", n++);
+      uint8_t pkt[256];
+      int len = build_packet(txt, 0, pkt, sizeof(pkt));
+      if (len > 0) {
+        ESP_LOGI(TAG, "📤 %s → %d ready peers (ts=%llu)", txt, ready,
+                 (unsigned long long)now_millis());
+        relay_to_peers(pkt, len);
+      }
+    } else {
+      ESP_LOGI(TAG, "⏳ peers=%d ready=%d", peer_count, ready);
+    }
+    vTaskDelay(pdMS_TO_TICKS(10000));
+  }
 }
 
-// ─── Main ──────────────────────────────────────────────────────
+/* ── Init ────────────────────────────────────────────────────── */
+static void on_sync(void) {
+  ble_hs_id_infer_auto(0, &own_addr_type);
+  ble_svc_gap_device_name_set("ESP32-MESH");
+
+  /* Log our BLE address */
+  uint8_t addr[6];
+  int rc = ble_hs_id_copy_addr(own_addr_type, addr, NULL);
+  if (rc == 0) {
+    ESP_LOGI(TAG, "📟 My BLE address: %02X:%02X:%02X:%02X:%02X:%02X (type=%d)",
+             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+             own_addr_type);
+  }
+
+  start_advertising();
+  start_scanning();
+  ESP_LOGI(TAG, "🚀 Synced — advertising + scanning");
+}
+
+static void host_task(void *p) {
+  nimble_port_run();
+  nimble_port_freertos_deinit();
+}
+
 void app_main(void) {
-    nvs_flash_init();
-
-    nimble_port_init();
-    ble_svc_gap_init();
-    ble_svc_gatt_init();
-
-    ble_gatts_count_cfg(gatt_svr_svcs);
-    ble_gatts_add_svcs(gatt_svr_svcs);
-
-    ble_hs_cfg.sync_cb = ble_app_on_sync;
-
-    nimble_port_freertos_init(host_task);
-
-    // Start the periodic message sender
-    xTaskCreate(mesh_send_task, "mesh_send", 4096, NULL, 5, NULL);
-
-    ESP_LOGI(TAG, "🚀 ESP32 Mesh Node started!");
+  nvs_flash_init();
+  nimble_port_init();
+  ble_svc_gap_init();
+  ble_svc_gatt_init();
+  ble_gatts_count_cfg(gatt_svcs);
+  ble_gatts_add_svcs(gatt_svcs);
+  ble_hs_cfg.sync_cb = on_sync;
+  nimble_port_freertos_init(host_task);
+  xTaskCreate(send_task, "mesh_tx", 4096, NULL, 5, NULL);
 }
