@@ -21,6 +21,10 @@ class MessageRepository(private val messageDao: MessageDao) {
         messageDao.deleteOldMessages(cutoff)
     }
 
+    suspend fun deleteAll() {
+        messageDao.deleteAll()
+    }
+
     /**
      * Get messages from the last 15 minutes only.
      * Used when syncing to a newly connected device — we don't flood them with stale data.

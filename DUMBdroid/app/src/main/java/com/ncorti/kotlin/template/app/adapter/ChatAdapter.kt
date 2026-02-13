@@ -5,6 +5,7 @@ import android.graphics.Typeface
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -15,11 +16,53 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class ChatAdapter(private val mySenderId: String) : ListAdapter<Message, RecyclerView.ViewHolder>(AudioDiffCallback()) {
+class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, RecyclerView.ViewHolder>(AudioDiffCallback()) {
+
+    fun updateSenderId(newId: String) {
+        mySenderId = newId
+        notifyDataSetChanged()
+    }
 
     companion object {
         private const val VIEW_TYPE_ME = 1
         private const val VIEW_TYPE_OTHER = 2
+
+        /** Check if the string is only emoji (1-3 emoji, no other text) */
+        fun isEmojiOnly(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() || trimmed.length > 20) return false
+            // Count codepoints that are emoji
+            val codePoints = trimmed.codePoints().toArray()
+            if (codePoints.size > 3) return false
+            return codePoints.all { cp ->
+                Character.getType(cp) == Character.OTHER_SYMBOL.toInt() ||
+                Character.getType(cp) == Character.SURROGATE.toInt() ||
+                (cp in 0x1F600..0x1FAFF) || // Emoticons, symbols, etc.
+                (cp in 0x2600..0x27BF) ||    // Misc symbols
+                (cp in 0x2300..0x23FF) ||     // Misc technical
+                (cp in 0xFE00..0xFE0F) ||    // Variation selectors
+                (cp in 0x200D..0x200D) ||     // ZWJ
+                (cp in 0xE0020..0xE007F) ||  // Tags
+                (cp == 0x20E3) ||             // Combining enclosing keycap
+                (cp in 0x1F1E0..0x1F1FF) ||  // Regional indicators (flags)
+                (cp in 0x1F900..0x1F9FF) ||  // Supplemental symbols
+                (cp in 0x1FA00..0x1FA6F) ||  // Chess symbols
+                (cp in 0x1FA70..0x1FAFF) ||  // Symbols extended-A
+                (cp in 0x231A..0x231B) ||    // Watch, hourglass
+                (cp in 0x2934..0x2935) ||    // Arrows
+                (cp in 0x25AA..0x25AB) ||    // Squares
+                (cp in 0x25FB..0x25FE) ||    // Squares
+                (cp in 0x2B05..0x2B07) ||    // Arrows
+                (cp in 0x2B1B..0x2B1C) ||    // Squares
+                (cp == 0x2B50) ||             // Star
+                (cp == 0x2B55) ||             // Circle
+                (cp == 0x3030) ||             // Wavy dash
+                (cp == 0x303D) ||             // Part alternation mark
+                (cp == 0x3297) ||             // Circled ideograph congratulation
+                (cp == 0x3299) ||             // Circled ideograph secret
+                (cp in 0xA9..0xAE)            // © ®
+            }
+        }
     }
 
     override fun getItemViewType(position: Int): Int {
@@ -50,23 +93,40 @@ class ChatAdapter(private val mySenderId: String) : ListAdapter<Message, Recycle
     class MeViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val textBody: TextView = itemView.findViewById(R.id.text_message_body)
         private val textTime: TextView = itemView.findViewById(R.id.text_message_time)
+        private val bubble: LinearLayout = itemView.findViewById(R.id.bubble_container)
 
         fun bind(message: Message) {
             val bodyText = String(message.content)
             val timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
-            
-            if (message.isUrgent) {
+            val emojiOnly = isEmojiOnly(bodyText) && !message.isUrgent
+
+            if (emojiOnly) {
+                textBody.text = bodyText
+                textBody.textSize = 48f
+                textBody.setTypeface(null, Typeface.NORMAL)
+                textBody.setTextColor(Color.WHITE)
+                bubble.setBackgroundColor(Color.TRANSPARENT)
+                bubble.setPadding(0, 0, 0, 0)
+                textTime.text = timeText
+                textTime.setTextColor(Color.parseColor("#DDFFFFFF"))
+            } else if (message.isUrgent) {
                 textBody.text = "📌 $bodyText"
+                textBody.textSize = 16f
                 textBody.setTextColor(Color.parseColor("#FF4444"))
                 textBody.setTypeface(null, Typeface.BOLD)
                 textTime.text = "⚠️ URGENT · $timeText"
                 textTime.setTextColor(Color.parseColor("#FF6666"))
+                bubble.setBackgroundResource(R.drawable.bg_bubble_me)
+                bubble.setPadding(36, 36, 36, 36)
             } else {
                 textBody.text = bodyText
+                textBody.textSize = 16f
                 textBody.setTextColor(Color.WHITE)
                 textBody.setTypeface(null, Typeface.NORMAL)
                 textTime.text = timeText
                 textTime.setTextColor(Color.parseColor("#DDFFFFFF"))
+                bubble.setBackgroundResource(R.drawable.bg_bubble_me)
+                bubble.setPadding(36, 36, 36, 36)
             }
         }
     }
@@ -75,26 +135,44 @@ class ChatAdapter(private val mySenderId: String) : ListAdapter<Message, Recycle
         private val textBody: TextView = itemView.findViewById(R.id.text_message_body)
         private val textTime: TextView = itemView.findViewById(R.id.text_message_time)
         private val textSender: TextView = itemView.findViewById(R.id.text_message_sender)
+        private val bubble: LinearLayout = itemView.findViewById(R.id.bubble_container)
 
         fun bind(message: Message) {
             val bodyText = String(message.content)
             val timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
-            textSender.text = message.senderId
-            
-            if (message.isUrgent) {
+            textSender.text = message.displayName
+            val emojiOnly = isEmojiOnly(bodyText) && !message.isUrgent
+
+            if (emojiOnly) {
+                textBody.text = bodyText
+                textBody.textSize = 48f
+                textBody.setTypeface(null, Typeface.NORMAL)
+                textBody.setTextColor(Color.WHITE)
+                bubble.setBackgroundColor(Color.TRANSPARENT)
+                bubble.setPadding(0, 0, 0, 0)
+                textTime.text = timeText
+                textTime.setTextColor(Color.parseColor("#DDFFFFFF"))
+                textSender.setTextColor(Color.parseColor("#B0B0B0"))
+            } else if (message.isUrgent) {
                 textBody.text = "📌 $bodyText"
+                textBody.textSize = 16f
                 textBody.setTextColor(Color.parseColor("#FF4444"))
                 textBody.setTypeface(null, Typeface.BOLD)
                 textTime.text = "⚠️ URGENT · $timeText"
                 textTime.setTextColor(Color.parseColor("#FF6666"))
                 textSender.setTextColor(Color.parseColor("#FF8888"))
+                bubble.setBackgroundResource(R.drawable.bg_bubble_other)
+                bubble.setPadding(36, 36, 36, 36)
             } else {
                 textBody.text = bodyText
+                textBody.textSize = 16f
                 textBody.setTextColor(Color.WHITE)
                 textBody.setTypeface(null, Typeface.NORMAL)
                 textTime.text = timeText
                 textTime.setTextColor(Color.parseColor("#DDFFFFFF"))
                 textSender.setTextColor(Color.parseColor("#B0B0B0"))
+                bubble.setBackgroundResource(R.drawable.bg_bubble_other)
+                bubble.setPadding(36, 36, 36, 36)
             }
         }
     }

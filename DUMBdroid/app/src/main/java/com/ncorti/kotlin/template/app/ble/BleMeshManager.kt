@@ -1,9 +1,15 @@
 package com.ncorti.kotlin.template.app.ble
 
 import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import com.ncorti.kotlin.template.app.MainActivity
+import com.ncorti.kotlin.template.app.MeshApp
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattServer
@@ -191,11 +197,13 @@ class BleMeshManager(
 
     /**
      * Create and broadcast a new message.
+     * @param senderId UUID for identity
+     * @param senderName Display nickname
      * @param urgency 0 = normal, 10+ = urgent (shown red & pinned)
      */
-    fun createAndBroadcastNewMessage(content: ByteArray, senderId: String, urgency: Int = 0) {
+    fun createAndBroadcastNewMessage(content: ByteArray, senderId: String, senderName: String = "", urgency: Int = 0) {
         scope.launch {
-            val message = Message(content = content, senderId = senderId, urgency = urgency)
+            val message = Message(content = content, senderId = senderId, senderName = senderName, urgency = urgency)
             if (!repository.exists(message.id)) {
                 repository.insert(message)
                 broadcastMessage(message)
@@ -210,6 +218,10 @@ class BleMeshManager(
                 if (!repository.exists(message.id)) {
                     Log.d("BleMesh", "New msg received: ${message.id} (urgency=${message.urgency})")
                     repository.insert(message)
+                    // Show notification for urgent messages when app is in background
+                    if (message.isUrgent && !MeshApp.isInForeground) {
+                        showUrgentNotification(message)
+                    }
                     broadcastMessage(message) 
                 } else {
                     Log.d("BleMesh", "Duplicate msg ignored: ${message.id}")
@@ -256,22 +268,54 @@ class BleMeshManager(
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun showUrgentNotification(message: Message) {
+        try {
+            val contentText = String(message.content)
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context, 0, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, MeshApp.CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("🚨 Urgent from ${message.senderId}")
+                .setContentText(contentText)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .build()
+
+            NotificationManagerCompat.from(context)
+                .notify(message.id.hashCode(), notification)
+        } catch (e: Exception) {
+            Log.e("BleMesh", "Failed to show notification", e)
+        }
+    }
+
     // ── Serialization ──────────────────────────────────────────
-    // Format v2: ID(36) | Timestamp(8) | Urgency(1) | SenderLen(1) | Sender(N) | Content(M)
+    // Format v3: ID(36) | Timestamp(8) | Urgency(1) | SenderIdLen(1) | SenderId(N) | SenderNameLen(1) | SenderName(M) | Content(rest)
     private fun serialize(message: Message): ByteArray {
-        val idBytes = message.id.toByteArray(StandardCharsets.UTF_8)    // 36 bytes
-        val senderBytes = message.senderId.toByteArray(StandardCharsets.UTF_8)
+        val idBytes = message.id.toByteArray(StandardCharsets.UTF_8)
+        val senderIdBytes = message.senderId.toByteArray(StandardCharsets.UTF_8)
+        val senderNameBytes = message.senderName.toByteArray(StandardCharsets.UTF_8)
         val contentBytes = message.content
         
         val buffer = ByteBuffer.allocate(
-            idBytes.size + 8 + 1 + 1 + senderBytes.size + contentBytes.size
+            idBytes.size + 8 + 1 + 1 + senderIdBytes.size + 1 + senderNameBytes.size + contentBytes.size
         )
-        buffer.put(idBytes)                             // ID (36 bytes)
-        buffer.putLong(message.timestamp)                // Timestamp (8 bytes)
-        buffer.put(message.urgency.coerceIn(0, 255).toByte()) // Urgency (1 byte)
-        buffer.put(senderBytes.size.toByte())            // SenderLen (1 byte)
-        buffer.put(senderBytes)                          // Sender (N bytes)
-        buffer.put(contentBytes)                         // Content (M bytes)
+        buffer.put(idBytes)                                         // ID (36 bytes)
+        buffer.putLong(message.timestamp)                            // Timestamp (8 bytes)
+        buffer.put(message.urgency.coerceIn(0, 255).toByte())       // Urgency (1 byte)
+        buffer.put(senderIdBytes.size.toByte())                      // SenderIdLen (1 byte)
+        buffer.put(senderIdBytes)                                    // SenderId (N bytes)
+        buffer.put(senderNameBytes.size.toByte())                    // SenderNameLen (1 byte)
+        buffer.put(senderNameBytes)                                  // SenderName (M bytes)
+        buffer.put(contentBytes)                                     // Content (rest)
         return buffer.array()
     }
 
@@ -282,31 +326,44 @@ class BleMeshManager(
         buffer.get(idBytes)
         val id = String(idBytes, StandardCharsets.UTF_8)
         
-        // Try to read v2 format (with timestamp + urgency)
         var timestamp = System.currentTimeMillis()
         var urgency = 0
         
-        if (buffer.remaining() > 9) { // At least timestamp(8) + urgency(1) + senderLen(1) + something
+        if (buffer.remaining() > 9) {
             val readTimestamp = buffer.getLong()
-            // Sanity check: if timestamp looks valid (after year 2020 and not too far in future)
             if (readTimestamp > 1577836800000L && readTimestamp < System.currentTimeMillis() + 86400000L) {
                 timestamp = readTimestamp
                 urgency = buffer.get().toInt() and 0xFF
             } else {
-                // Probably v1 format — rewind and parse as v1
                 buffer.position(36)
             }
         }
         
-        val senderLen = buffer.get().toInt() and 0xFF
-        val senderBytes = ByteArray(senderLen)
-        buffer.get(senderBytes)
-        val senderId = String(senderBytes, StandardCharsets.UTF_8)
+        // Read senderId
+        val senderIdLen = buffer.get().toInt() and 0xFF
+        val senderIdBytes = ByteArray(senderIdLen)
+        buffer.get(senderIdBytes)
+        val senderId = String(senderIdBytes, StandardCharsets.UTF_8)
+        
+        // Try to read senderName (v3 format) — if remaining data looks like it has nameLen + name + content
+        var senderName = ""
+        if (buffer.remaining() > 1) {
+            val savedPos = buffer.position()
+            val nameLen = buffer.get().toInt() and 0xFF
+            if (nameLen <= buffer.remaining()) {
+                val nameBytes = ByteArray(nameLen)
+                buffer.get(nameBytes)
+                senderName = String(nameBytes, StandardCharsets.UTF_8)
+            } else {
+                // Not v3 format, rewind
+                buffer.position(savedPos)
+            }
+        }
         
         val contentBytes = ByteArray(buffer.remaining())
         buffer.get(contentBytes)
         
-        return Message(id = id, senderId = senderId, content = contentBytes, 
-                       timestamp = timestamp, urgency = urgency)
+        return Message(id = id, senderId = senderId, senderName = senderName,
+                       content = contentBytes, timestamp = timestamp, urgency = urgency)
     }
 }

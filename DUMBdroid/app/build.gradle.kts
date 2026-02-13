@@ -84,6 +84,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.gson)
     implementation(libs.androidx.recyclerview)
+    implementation("androidx.lifecycle:lifecycle-process:2.8.7")
 
     testImplementation(libs.junit)
 

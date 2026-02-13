@@ -18,6 +18,7 @@
         android:textStyle="bold" />
 
     <LinearLayout
+        android:id="@+id/bubble_container"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:background="@drawable/bg_bubble_other"

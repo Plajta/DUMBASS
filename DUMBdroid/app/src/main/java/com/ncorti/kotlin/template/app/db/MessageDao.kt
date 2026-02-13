@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface MessageDao {
     // All messages: urgent (pinned) first, then by timestamp
-    @Query("SELECT * FROM messages ORDER BY (CASE WHEN urgency >= 10 THEN 0 ELSE 1 END) ASC, timestamp ASC")
+    @Query("SELECT * FROM messages ORDER BY timestamp ASC")
     fun getAllMessages(): Flow<List<Message>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -20,6 +20,9 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE timestamp < :cutoffTime")
     suspend fun deleteOldMessages(cutoffTime: Long)
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAll()
 
     // Get messages newer than a cutoff time (for syncing to new devices)
     @Query("SELECT * FROM messages WHERE timestamp >= :sinceTime ORDER BY timestamp ASC")
