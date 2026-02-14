@@ -1,12 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="colorPrimary">#2196F3</color> <!-- Material Blue -->
-    <color name="colorPrimaryDark">#1976D2</color>
-    <color name="colorAccent">#64FFDA</color> <!-- Teal/Cyan -->
-    <color name="background">#121212</color> <!-- Dark Background -->
-    <color name="surface">#1E1E1E</color> <!-- Slightly lighter surface -->
-    <color name="textPrimary">#FFFFFF</color>
-    <color name="textSecondary">#B0B0B0</color>
-    <color name="bubble_me">#2196F3</color>
-    <color name="bubble_other">#333333</color>
+    <color name="colorPrimary">#5B6EF5</color>
+    <color name="colorPrimaryDark">#4254E0</color>
+    <color name="colorAccent">#5B6EF5</color>
+    <color name="background">#0D0D0D</color>
+    <color name="surface">#1A1A1A</color>
+    <color name="surfaceVariant">#242424</color>
+    <color name="textPrimary">#F0F0F0</color>
+    <color name="textSecondary">#808080</color>
+    <color name="bubble_me">#5B6EF5</color>
+    <color name="bubble_other">#1E1E1E</color>
+    <color name="input_bg">#1A1A1A</color>
+    <color name="divider">#2A2A2A</color>
+    <color name="urgent_red">#FF4757</color>
+    <color name="urgent_red_light">#FF6B7A</color>
 </resources>

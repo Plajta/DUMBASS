@@ -24,11 +24,7 @@ class MainActivity : AppCompatActivity() {
     private var urgentMode = false
     private lateinit var myNickname: String
 
-    companion object {
-        private const val MENU_LOGS = 1
-        private const val MENU_NICKNAME = 2
-        private const val MENU_CLEAR = 3
-    }
+    /* Menu constants removed */
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
@@ -64,20 +60,9 @@ class MainActivity : AppCompatActivity() {
         bleManager = app.bleManager
 
         // Setup ⋮ menu button
-        binding.btnMenu.setOnClickListener { anchor ->
-            val popup = android.widget.PopupMenu(this, anchor)
-            popup.menu.add(0, MENU_NICKNAME, 0, "✏️ Change Nickname")
-            popup.menu.add(0, MENU_LOGS, 1, "📋 Show Logs")
-            popup.menu.add(0, MENU_CLEAR, 2, "🗑️ Clear Messages")
-            popup.setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    MENU_NICKNAME -> { showNicknameDialog(); true }
-                    MENU_LOGS -> { startActivity(android.content.Intent(this, LogActivity::class.java)); true }
-                    MENU_CLEAR -> { showClearDialog(); true }
-                    else -> false
-                }
-            }
-            popup.show()
+        // Setup ⋮ menu button -> Opens Settings Activity
+        binding.btnMenu.setOnClickListener {
+            startActivity(android.content.Intent(this, SettingsActivity::class.java))
         }
 
         binding.editTextFactorial.hint = "Type a message..."
@@ -87,6 +72,7 @@ class MainActivity : AppCompatActivity() {
         myNickname = prefs.getString("nickname", null) ?: Build.MODEL.also {
             prefs.edit().putString("nickname", it).apply()
         }
+        bleManager.currentNickname = myNickname
         // Keep a persistent unique ID for dedup (separate from display name)
         val myId = prefs.getString("user_id", null) ?: java.util.UUID.randomUUID().toString().also {
             prefs.edit().putString("user_id", it).apply()
@@ -94,13 +80,13 @@ class MainActivity : AppCompatActivity() {
         
         // Setup RecyclerView
         val adapter = com.ncorti.kotlin.template.app.adapter.ChatAdapter(myId)
+        adapter.myNickname = myNickname
         binding.recyclerMessages.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this).apply {
             stackFromEnd = true
         }
         binding.recyclerMessages.adapter = adapter
 
         // Setup Send Button — tap = normal, long-press = toggle urgent mode
-        binding.buttonAppcompose.text = "Send"
         binding.buttonAppcompose.setOnClickListener {
             val text = binding.editTextFactorial.text.toString()
             if (text.isNotEmpty()) {
@@ -114,6 +100,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.editTextFactorial.addTextChangedListener(object : android.text.TextWatcher {
+             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                 updateUrgentUI()
+             }
+             override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+
         // Long-press Send to toggle urgent mode
         binding.buttonAppcompose.setOnLongClickListener {
             urgentMode = !urgentMode
@@ -123,8 +117,8 @@ class MainActivity : AppCompatActivity() {
         }
         
         // Update EditText background
-        binding.editTextFactorial.background = ContextCompat.getDrawable(this, R.drawable.bg_bubble_other)
-        binding.editTextFactorial.setTextColor(ContextCompat.getColor(this, R.color.textPrimary))
+        // Initialize button state
+        updateUrgentUI()
 
         // Observe Messages
         lifecycleScope.launch {
@@ -142,6 +136,8 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             bleManager.connectionCount.collect { count ->
                 binding.description.text = if (count > 0) "Online ($count peers)" else "Searching for peers..."
+                val statusColor = if (count > 0) 0xFF4CAF50.toInt() else 0xFFFFC107.toInt()
+                binding.statusDot.backgroundTintList = android.content.res.ColorStateList.valueOf(statusColor)
             }
         }
 
@@ -149,47 +145,19 @@ class MainActivity : AppCompatActivity() {
         checkAndStart()
     }
 
-    // ─── Nickname Dialog ───────────────────────────────────────
-    private fun showNicknameDialog() {
-        val input = EditText(this).apply {
-            setText(myNickname)
-            setSelection(text.length)
-            hint = "Enter your nickname"
-            setPadding(48, 32, 48, 32)
+    override fun onResume() {
+        super.onResume()
+        // Reload nickname if updated in Settings
+        val prefs = getSharedPreferences("mesh_prefs", MODE_PRIVATE)
+        val newNick = prefs.getString("nickname", null)
+        if (newNick != null && newNick != myNickname) {
+            myNickname = newNick
+            binding.title.text = "BLE Mesh · $myNickname"
         }
-
-        AlertDialog.Builder(this)
-            .setTitle("Change Nickname")
-            .setMessage("Your name visible to other mesh peers:")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
-                val newName = input.text.toString().trim()
-                if (newName.isNotEmpty()) {
-                    myNickname = newName
-                    getSharedPreferences("mesh_prefs", MODE_PRIVATE)
-                        .edit().putString("nickname", newName).apply()
-                    binding.title.text = "BLE Mesh · $newName"
-                    Toast.makeText(this, "Nickname: $newName", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
-    // ─── Clear Messages Dialog ─────────────────────────────────
-    private fun showClearDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Clear Messages")
-            .setMessage("Delete all messages from this device?")
-            .setPositiveButton("Clear") { _, _ ->
-                lifecycleScope.launch {
-                    (application as MeshApp).repository.deleteAll()
-                    Toast.makeText(this@MainActivity, "Messages cleared", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
+    // ─── Nickname Dialog ───────────────────────────────────────
+    // ─── Dialogs Moved to SettingsActivity ─────────────────────
 
     // ─── Pinned Urgent Messages ────────────────────────────────
     private fun updatePinnedMessages(
@@ -236,12 +204,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateUrgentUI() {
-        if (urgentMode) {
-            binding.buttonAppcompose.text = "🚨 URGENT"
-            binding.buttonAppcompose.setBackgroundColor(0xFFFF4444.toInt())
+        val hasText = binding.editTextFactorial.text.isNotBlank()
+        binding.buttonAppcompose.isEnabled = hasText
+        
+        if (!hasText) {
+             // Inactive state: Gray background, Gray icon
+             binding.buttonAppcompose.backgroundTintList = android.content.res.ColorStateList.valueOf(0xFF333333.toInt())
+             binding.buttonAppcompose.setColorFilter(0xFF888888.toInt())
         } else {
-            binding.buttonAppcompose.text = "Send"
-            binding.buttonAppcompose.setBackgroundColor(ContextCompat.getColor(this, R.color.colorPrimary))
+            // Active state: White icon, Blue or Red background
+            if (urgentMode) {
+                binding.buttonAppcompose.backgroundTintList = android.content.res.ColorStateList.valueOf(0xFFFF4757.toInt()) // Red
+            } else {
+                binding.buttonAppcompose.backgroundTintList = android.content.res.ColorStateList.valueOf(ContextCompat.getColor(this, R.color.colorPrimary))
+            }
+            binding.buttonAppcompose.setColorFilter(android.graphics.Color.WHITE)
         }
     }
 

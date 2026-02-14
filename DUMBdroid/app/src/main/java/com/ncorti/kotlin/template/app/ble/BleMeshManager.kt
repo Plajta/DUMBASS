@@ -58,9 +58,18 @@ class BleMeshManager(
     private val _statusLog = kotlinx.coroutines.flow.MutableStateFlow("Ready.")
     val statusLog = _statusLog.asStateFlow()
 
+    var currentNickname: String = ""
+
+    private val _lastRssi = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
+    val lastRssi = _lastRssi.asStateFlow()
+
+
     private fun log(msg: String) {
         Log.d("BleMesh", msg)
-        _statusLog.value = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}: $msg\n${_statusLog.value.take(500)}"
+        val newEntry = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}: $msg"
+        val current = _statusLog.value
+        val combined = if (current.isEmpty()) newEntry else "$current\n$newEntry"
+        _statusLog.value = if (combined.length > 50000) combined.takeLast(50000) else combined
     }
 
     fun start() {
@@ -172,6 +181,15 @@ class BleMeshManager(
                 }
             }
         }
+
+        override fun onReadRemoteRssi(gatt: BluetoothGatt?, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                log("Signal Strength for ${gatt?.device?.address}: $rssi dBm")
+                _lastRssi.value = rssi
+            } else {
+                log("Failed to read RSSI for ${gatt?.device?.address}: Status $status")
+            }
+        }
     }
 
     private val serverCallback = object : BluetoothGattServerCallback() {
@@ -211,16 +229,74 @@ class BleMeshManager(
         }
     }
 
+    fun forceSync() {
+        log("Sending Force Sync Request (Urgency 254)...")
+        // Broadcast SYNC_REQ message
+        // Use a temporary ID for SYNC_REQ so we don't pollute logic
+        val syncMsg = Message(
+            content = "SYNC_REQ".toByteArray(),
+            senderId = java.util.UUID.randomUUID().toString(), 
+            senderName = "SYSTEM",
+            urgency = 254
+        )
+        broadcastMessage(syncMsg)
+    }
+
+    private fun triggerHistoryBroadcast() {
+        scope.launch {
+            val history = repository.getRecentMessages()
+            log("Broadcasting history (${history.size} msgs) due to SYNC_REQ")
+            for (msg in history) {
+                // Don't re-broadcast SYNC_REQ itself or future messages
+                if (msg.urgency != 254) {
+                    broadcastMessage(msg)
+                    kotlinx.coroutines.delay(150)
+                }
+            }
+        }
+    }
+    
+    fun requestSignalStrengthUpdate() {
+        synchronized(connectedDevices) {
+            if (connectedDevices.isEmpty()) {
+                log("No connected devices to measure signal.")
+                return
+            }
+            log("Reading signal strength for ${connectedDevices.size} devices...")
+            for (gatt in connectedDevices) {
+                gatt.readRemoteRssi()
+            }
+        }
+    }
+
     private fun handleIncomingPacket(bytes: ByteArray) {
         scope.launch {
             try {
                 val message = deserialize(bytes)
+                
+                // Ignore messages from the future (> 5 mins tolerance)
+                if (message.timestamp > System.currentTimeMillis() + 300000L) {
+                     Log.d("BleMesh", "Ignored future msg: ${message.id} Time: ${message.timestamp}")
+                     return@launch
+                }
+                
+                // Handle SYNC_REQ (Control Message)
+                if (message.urgency == 254) {
+                     Log.d("BleMesh", "Received SYNC_REQ from ${message.senderId}")
+                     triggerHistoryBroadcast()
+                     return@launch
+                }
+
                 if (!repository.exists(message.id)) {
                     Log.d("BleMesh", "New msg received: ${message.id} (urgency=${message.urgency})")
                     repository.insert(message)
-                    // Show notification for urgent messages when app is in background
-                    if (message.isUrgent && !MeshApp.isInForeground) {
-                        showUrgentNotification(message)
+                    
+                    // Show notification for urgent messages OR mentions when bg
+                    val contentStr = String(message.content)
+                    val isMentioned = currentNickname.isNotEmpty() && contentStr.contains("@$currentNickname")
+                    
+                    if ((message.isUrgent || isMentioned) && !MeshApp.isInForeground) {
+                        showNotification(message, isUrgent = message.isUrgent)
                     }
                     broadcastMessage(message) 
                 } else {
@@ -269,9 +345,12 @@ class BleMeshManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun showUrgentNotification(message: Message) {
+    private fun showNotification(message: Message, isUrgent: Boolean) {
         try {
             val contentText = String(message.content)
+            val title = if (isUrgent) "🚨 Urgent from ${message.senderName.ifEmpty { message.senderId.take(8) }}" 
+                        else "🔔 Mentioned by ${message.senderName.ifEmpty { message.senderId.take(8) }}"
+
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
@@ -282,7 +361,7 @@ class BleMeshManager(
 
             val notification = NotificationCompat.Builder(context, MeshApp.CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("🚨 Urgent from ${message.senderId}")
+                .setContentTitle(title)
                 .setContentText(contentText)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)

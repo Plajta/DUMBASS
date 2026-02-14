@@ -40,7 +40,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".LogActivity" android:label="Mesh Logs" />
+        <activity android:name=".LogActivity" android:label="Mesh Logs"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SettingsActivity" android:label="Settings" />
     </application>
 
 </manifest>

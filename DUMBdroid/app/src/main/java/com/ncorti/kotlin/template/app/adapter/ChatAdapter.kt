@@ -22,6 +22,8 @@ class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, Recycle
         mySenderId = newId
         notifyDataSetChanged()
     }
+    
+    var myNickname: String = ""
 
     companion object {
         private const val VIEW_TYPE_ME = 1
@@ -86,7 +88,7 @@ class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, Recycle
         if (holder is MeViewHolder) {
             holder.bind(message)
         } else if (holder is OtherViewHolder) {
-            holder.bind(message)
+            holder.bind(message, myNickname)
         }
     }
 
@@ -137,7 +139,7 @@ class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, Recycle
         private val textSender: TextView = itemView.findViewById(R.id.text_message_sender)
         private val bubble: LinearLayout = itemView.findViewById(R.id.bubble_container)
 
-        fun bind(message: Message) {
+        fun bind(message: Message, myNickname: String) {
             val bodyText = String(message.content)
             val timeText = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
             textSender.text = message.displayName
@@ -164,18 +166,52 @@ class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, Recycle
                 bubble.setBackgroundResource(R.drawable.bg_bubble_other)
                 bubble.setPadding(36, 36, 36, 36)
             } else {
-                textBody.text = bodyText
+                bubble.setBackgroundResource(R.drawable.bg_bubble_other)
+                bubble.setPadding(36, 36, 36, 36)
+                val bgDrawable = bubble.background.mutate()
+
+                // Check for mentions
+                if (myNickname.isNotEmpty() && bodyText.contains("@$myNickname", true)) {
+                    // 1. Bubble Background -> Dark Yellow
+                    val darkYellow = Color.parseColor("#423600")
+                    bgDrawable.setTint(darkYellow)
+
+                    // 2. Tag Styling -> Darker/Lighter Accent
+                    val spannable = android.text.SpannableString(bodyText)
+                    val typedValue = android.util.TypedValue()
+                    itemView.context.theme.resolveAttribute(android.R.attr.colorAccent, typedValue, true)
+                    val accentColor = typedValue.data
+
+                    // Calculate Colors
+                    // Darker Background: Blend Accent with Black (30%)
+                    val textBg = androidx.core.graphics.ColorUtils.blendARGB(accentColor, Color.BLACK, 0.3f)
+                    // Lighter Text: Blend Accent with White (70%) - Very Light
+                    val textFg = androidx.core.graphics.ColorUtils.blendARGB(accentColor, Color.WHITE, 0.7f)
+                    
+                    val mention = "@$myNickname"
+                    var start = bodyText.indexOf(mention, ignoreCase = true)
+                    while (start >= 0) {
+                        val end = start + mention.length
+                        spannable.setSpan(RoundedBackgroundSpan(textBg, textFg), start, end, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        start = bodyText.indexOf(mention, end, ignoreCase = true)
+                    }
+                    textBody.text = spannable
+                } else {
+                    bgDrawable.setTintList(null)
+                    textBody.text = bodyText
+                }
+                
                 textBody.textSize = 16f
                 textBody.setTextColor(Color.WHITE)
                 textBody.setTypeface(null, Typeface.NORMAL)
                 textTime.text = timeText
                 textTime.setTextColor(Color.parseColor("#DDFFFFFF"))
                 textSender.setTextColor(Color.parseColor("#B0B0B0"))
-                bubble.setBackgroundResource(R.drawable.bg_bubble_other)
-                bubble.setPadding(36, 36, 36, 36)
             }
         }
     }
+
+
 
     class AudioDiffCallback : DiffUtil.ItemCallback<Message>() {
         override fun areItemsTheSame(oldItem: Message, newItem: Message): Boolean {
@@ -184,6 +220,38 @@ class ChatAdapter(private var mySenderId: String) : ListAdapter<Message, Recycle
 
         override fun areContentsTheSame(oldItem: Message, newItem: Message): Boolean {
             return oldItem == newItem
+        }
+    }
+
+    class RoundedBackgroundSpan(
+        private val backgroundColor: Int,
+        private val textColor: Int
+    ) : android.text.style.ReplacementSpan() {
+        override fun getSize(paint: android.graphics.Paint, text: CharSequence, start: Int, end: Int, fm: android.graphics.Paint.FontMetricsInt?): Int {
+            if (fm != null) {
+                val pfm = paint.fontMetricsInt
+                fm.top = pfm.top
+                fm.ascent = pfm.ascent
+                fm.descent = pfm.descent
+                fm.bottom = pfm.bottom
+            }
+            return (paint.measureText(text, start, end) + 32).toInt() // 16px padding each side
+        }
+
+        override fun draw(canvas: android.graphics.Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: android.graphics.Paint) {
+            val originalColor = paint.color
+            val width = paint.measureText(text, start, end) + 32
+            
+            // Draw Round Rect
+            paint.color = backgroundColor
+            val rect = android.graphics.RectF(x, top.toFloat(), x + width, bottom.toFloat())
+            canvas.drawRoundRect(rect, 16f, 16f, paint)
+            
+            // Draw Text
+            paint.color = textColor
+            canvas.drawText(text, start, end, x + 16, y.toFloat(), paint)
+            
+            paint.color = originalColor
         }
     }
 }
