@@ -4,12 +4,16 @@
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border-bottom: 1px solid #222;
-    padding: 0.25rem 1rem !important;
+    padding: 0.25rem 2rem !important;
     margin: 0;
     align-items: center;
 }
 
 /* Search text input */
+.stColumns:first-of-type .stTextInput {
+    margin-left: 1rem;
+}
+
 .stColumns:first-of-type .stTextInput input {
     background: #000;
     border: 1px solid #333;
@@ -39,6 +43,7 @@
     font-weight: 600;
     letter-spacing: -0.02em;
     white-space: nowrap;
+    padding-right: 1.5rem;
 }
 
 /* Search results dropdown */

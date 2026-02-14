@@ -1,12 +1,13 @@
 /* ── Sidebar container ── */
 section[data-testid="stSidebar"] {
-    background-color: #0A0A0A;
-    border-right: 1px solid #222;
+    background-color: #111 !important;
+    border-right: 1px solid #333;
     font-family: 'Inter', sans-serif;
+    z-index: 999 !important;
 }
 
 section[data-testid="stSidebar"]>div:first-child {
-    background-color: #0A0A0A;
+    background-color: #111 !important;
     padding: 1.5rem 1.2rem;
 }
 

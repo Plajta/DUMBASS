@@ -2,3 +2,11 @@ folium==0.20.0
 requests==2.32.5
 streamlit==1.54.0
 streamlit-folium==0.26.1
+geopandas
+networkx
+scikit-learn
+shapely
+pyproj
+numpy
+matplotlib
+scipy
