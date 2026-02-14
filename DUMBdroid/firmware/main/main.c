@@ -104,10 +104,17 @@ static void write_be64(uint8_t *dst, uint64_t v) {
     v >>= 8;
   }
 }
+/* Build-time epoch from CMake (regenerated every build via date +%s) */
+#include "build_time.h"
 
-/* Clock sync: calibrated when we receive a message from a phone */
-static int64_t time_offset = COMPILE_TIME_SEC * 1000LL; /* set at build time */
+static int64_t time_offset;
 static bool time_synced = false;
+
+static void init_clock(void) {
+  time_offset = BUILD_EPOCH_SEC * 1000LL;
+  ESP_LOGI(TAG, "🕐 Build epoch: %lld s → now_ms=%llu",
+           (long long)BUILD_EPOCH_SEC, (unsigned long long)(time_offset));
+}
 
 static uint64_t now_millis(void) {
   return (uint64_t)(time_offset + (int64_t)(esp_timer_get_time() / 1000ULL));
@@ -192,10 +199,15 @@ static void relay_to_peers(const uint8_t *pkt, int len) {
 }
 
 /* ── Build v3 packet ─────────────────────────────────────────── */
-static int build_packet(const char *text, uint8_t urgency, uint8_t *out,
-                        size_t out_max) {
+static int build_packet(const char *text, uint8_t urgency,
+                        const char *forced_uuid, uint8_t *out, size_t out_max) {
   char uuid[37];
-  generate_uuid(uuid);
+  if (forced_uuid) {
+    strncpy(uuid, forced_uuid, 36);
+    uuid[36] = '\0';
+  } else {
+    generate_uuid(uuid);
+  }
   size_t id_len = strlen(SENDER_ID);
   size_t name_len = strlen(SENDER_NAME);
   size_t txt_len = strlen(text);
@@ -240,9 +252,13 @@ static void handle_incoming(const uint8_t *buf, uint16_t len) {
     pos += 8;
     urgency = buf[pos++];
     if (ts > 1577836800000ULL && ts < 2000000000000ULL && ts > now_millis()) {
-      time_offset = (int64_t)ts - (int64_t)(esp_timer_get_time() / 1000ULL);
-      time_synced = true;
-      ESP_LOGI(TAG, "⏰ Clock synced to %llu", (unsigned long long)ts);
+      /* Sync disabled to prevent jumping to incorrect future timestamps from
+       * peers */
+      /* time_offset = (int64_t)ts - (int64_t)(esp_timer_get_time() / 1000ULL);
+       */
+      /* time_synced = true; */
+      ESP_LOGI(TAG, "⏰ Ignored peer timestamp %llu (using build time)",
+               (unsigned long long)ts);
     }
   }
 
@@ -503,8 +519,19 @@ static int gap_event(struct ble_gap_event *e, void *arg) {
 
 /* ── Periodic hello ──────────────────────────────────────────── */
 static void send_task(void *arg) {
-  int n = 0;
-  vTaskDelay(pdMS_TO_TICKS(8000));
+  // Generate ONE UUID per boot — same ID for every send so peers dedup,
+  // but a fresh ID after reboot so everyone gets it again.
+  char ALERT_UUID[37];
+  generate_uuid(ALERT_UUID);
+  ESP_LOGI(TAG, "🚨 Alert UUID for this boot: %s", ALERT_UUID);
+  const char *ALERT_TEXT =
+      "!!KRIZOVE INFO!! STAV: Vypadek proudu v cele SR. "
+      "OPRAVA: min. 48h. POMOC: Nemocnice u namesti. "
+      "VODA: ZS Majova 10-16h. JIDLO: Market Hlavni (pouze hotovost). "
+      "RADIO: 92.6 FM. ZAKAZ VYCHAZENI: 20:00-06:00.";
+
+  vTaskDelay(pdMS_TO_TICKS(5000));
+
   while (1) {
     int ready = 0;
     for (int i = 0; i < peer_count; i++)
@@ -512,19 +539,19 @@ static void send_task(void *arg) {
         ready++;
 
     if (ready > 0) {
-      char txt[64];
-      snprintf(txt, sizeof(txt), "Hello from ESP32! #%d", n++);
-      uint8_t pkt[256];
-      int len = build_packet(txt, 0, pkt, sizeof(pkt));
+      uint8_t pkt[512]; // Increased buffer for long text
+      // Use fixed UUID, urgency 10 (Critical/Red)
+      int len = build_packet(ALERT_TEXT, 10, ALERT_UUID, pkt, sizeof(pkt));
       if (len > 0) {
-        ESP_LOGI(TAG, "📤 %s → %d ready peers (ts=%llu)", txt, ready,
-                 (unsigned long long)now_millis());
+        ESP_LOGI(TAG, "📤 Sending Critical Alert → %d ready peers (ts=%llu)",
+                 ready, (unsigned long long)now_millis());
         relay_to_peers(pkt, len);
       }
     } else {
-      ESP_LOGI(TAG, "⏳ peers=%d ready=%d", peer_count, ready);
+      ESP_LOGI(TAG, "⏳ peers=%d ready=%d (waiting to send alert)", peer_count,
+               ready);
     }
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    vTaskDelay(pdMS_TO_TICKS(5000)); // Repeat every 5 seconds
   }
 }
 
@@ -553,6 +580,7 @@ static void host_task(void *p) {
 }
 
 void app_main(void) {
+  init_clock();
   nvs_flash_init();
   nimble_port_init();
   ble_svc_gap_init();

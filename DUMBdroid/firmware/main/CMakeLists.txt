@@ -1,6 +1,10 @@
 idf_component_register(SRCS "main.c"
-                       INCLUDE_DIRS ".")
+                       INCLUDE_DIRS "."
+                       PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}")
 
-# Inject compile-time epoch seconds so ESP32 has approximately correct time
-execute_process(COMMAND date +%s OUTPUT_VARIABLE EPOCH_SEC OUTPUT_STRIP_TRAILING_WHITESPACE)
-target_compile_definitions(${COMPONENT_LIB} PRIVATE COMPILE_TIME_SEC=${EPOCH_SEC}LL)
+# Generate build_time.h with current epoch at EVERY build (not just configure)
+add_custom_target(generate_build_time
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/gen_build_time.sh ${CMAKE_CURRENT_BINARY_DIR}/build_time.h
+    COMMENT "Generating build timestamp"
+)
+add_dependencies(${COMPONENT_LIB} generate_build_time)
