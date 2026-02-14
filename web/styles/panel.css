@@ -1,0 +1,70 @@
+/* ── Right panel (in-page column) ── */
+
+/* Heading */
+.panel-heading {
+    color: #EDEDED;
+    font-size: 0.95rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    border-bottom: 1px solid #222;
+    padding-bottom: 0.6rem;
+    margin-bottom: 0.8rem;
+}
+
+/* Hint text */
+.panel-hint {
+    color: #999;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    margin-bottom: 1rem;
+}
+
+/* Area count label */
+.panel-label {
+    color: #bbb;
+    font-size: 0.78rem;
+    font-weight: 500;
+    margin-bottom: 0.5rem;
+}
+
+/* Empty state */
+.panel-empty {
+    color: #777;
+    font-size: 0.8rem;
+    font-style: italic;
+    padding: 1rem 0;
+}
+
+/* Code block (GeoJSON output) */
+pre {
+    background-color: #000 !important;
+    border: 1px solid #222 !important;
+    border-radius: 8px !important;
+    color: #bbb !important;
+    font-size: 0.72rem !important;
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+/* Download + Send buttons */
+.stDownloadButton>button,
+.stButton>button {
+    width: 100%;
+    background-color: #EDEDED;
+    color: #000;
+    font-family: 'Inter', sans-serif;
+    font-weight: 600;
+    font-size: 0.8rem;
+    border: none;
+    padding: 0.55rem 1rem;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.stDownloadButton>button:hover,
+.stButton>button:hover {
+    background-color: #fff;
+    transform: scale(1.02);
+    box-shadow: 0 0 15px rgba(255, 255, 255, 0.12);
+}

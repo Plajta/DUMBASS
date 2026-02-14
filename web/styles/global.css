@@ -19,9 +19,12 @@ body,
     background-size: 40px 40px;
 }
 
-/* Remove all default padding so map can go edge-to-edge */
+/* Remove vertical padding so map can go edge-to-edge, keep horizontal */
 .block-container {
-    padding: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    padding-left: 1.5rem !important;
+    padding-right: 1.5rem !important;
     max-width: 100% !important;
 }
 
