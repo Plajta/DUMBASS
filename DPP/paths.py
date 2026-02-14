@@ -1,6 +1,7 @@
 import numpy as np
 from shapely.geometry import LineString
-from sklearn.cluster import KMeans
+from sklearn.cluster import MiniBatchKMeans
+from scipy.spatial import KDTree
 import networkx as nx
 
 
@@ -9,6 +10,9 @@ DRONE_SPEED = 5.0  # m/s
 SIGNAL_RADIUS = 50.0  # meters (coverage radius)
 BATTERY_LIFE = 600.0  # seconds (10 minutes)
 N_DRONES = 10
+
+# How often to re-run clustering (every N simulation steps)
+CLUSTER_INTERVAL = 10
 
 
 class DUMBASS_Simulation:
@@ -45,8 +49,30 @@ class DUMBASS_Simulation:
                     "battery": BATTERY_LIFE,
                     "state": "IDLE",  # IDLE, COVERING, RETURNING, CHARGING
                     "path": [],  # Queue of nodes to fly to
+                    "_cached_path": [],  # Cached A* path for reuse
+                    "_cached_target": None,  # Target the cached path was computed for
                 }
             )
+
+        # 4. SPATIAL INDEX for fast nearest-node lookups (KDTree)
+        self._node_list = list(self.graph.nodes)
+        if self._node_list:
+            self._node_coords = np.array(self._node_list)
+            self._kdtree = KDTree(self._node_coords)
+        else:
+            self._node_coords = np.empty((0, 2))
+            self._kdtree = None
+
+        # 5. CACHED CLUSTERING state
+        self._cached_targets = []
+        self._last_cluster_step = -CLUSTER_INTERVAL  # Force first run
+
+    def _nearest_node(self, x, y):
+        """Find the nearest graph node to (x, y) using KDTree — O(log n)."""
+        if self._kdtree is None:
+            return None
+        _, idx = self._kdtree.query([x, y])
+        return self._node_list[idx]
 
     def get_van_pos(self, t):
         # Interpolate van position along the line based on speed * time
@@ -79,91 +105,101 @@ class DUMBASS_Simulation:
         if len(dirty_indices) == 0:
             return  # Mission Complete!
 
-        # Convert grid indices to world coordinates
-        dirty_coords = [self.grid_to_world(r, c) for r, c in dirty_indices]
-
-        # 3. ASSIGN TARGETS
-        # If we have lots of points, we cluster them to find "Hotspots"
-        # We ask for N clusters, where N is number of active drones
+        # 3. ASSIGN TARGETS (only re-cluster every CLUSTER_INTERVAL steps)
         active_drones = [d for d in self.drones if d["state"] == "COVERING"]
+        need_recluster = (self.time - self._last_cluster_step) >= CLUSTER_INTERVAL
 
-        targets = []
-        if len(active_drones) > 0 and len(dirty_coords) >= len(active_drones):
-            kmeans = KMeans(n_clusters=len(active_drones), n_init=10)
-            kmeans.fit(dirty_coords)
-            targets = kmeans.cluster_centers_
-        elif len(dirty_coords) > 0:
-            # Fallback if few points
-            targets = [dirty_coords[0]] * len(active_drones)
+        if need_recluster and len(active_drones) > 0:
+            # Convert grid indices to world coordinates
+            dirty_coords = np.column_stack([
+                self.bounds[0] + dirty_indices[:, 1] * self.resolution,
+                self.bounds[1] + dirty_indices[:, 0] * self.resolution,
+            ])
+
+            if len(dirty_coords) >= len(active_drones):
+                kmeans = MiniBatchKMeans(
+                    n_clusters=len(active_drones),
+                    n_init=1,
+                    max_iter=10,
+                    batch_size=min(1000, len(dirty_coords)),
+                )
+                kmeans.fit(dirty_coords)
+                self._cached_targets = kmeans.cluster_centers_
+            elif len(dirty_coords) > 0:
+                self._cached_targets = [dirty_coords[0]] * len(active_drones)
+
+            self._last_cluster_step = self.time
+
+        targets = self._cached_targets
 
         # 4. COMMAND EACH DRONE
         for i, drone in enumerate(self.drones):
             # --- LOGIC: BATTERY SAFETY CHECK ---
             # Calculate distance to Van
-            dist_to_van = np.linalg.norm(
-                np.array(drone["pos"]) - np.array(current_van_pos)
-            )
+            dx = drone["pos"][0] - current_van_pos[0]
+            dy = drone["pos"][1] - current_van_pos[1]
+            dist_to_van = (dx * dx + dy * dy) ** 0.5
             time_to_return = dist_to_van / DRONE_SPEED
             safety_margin = 30.0  # seconds
 
             if drone["battery"] < (time_to_return + safety_margin):
                 drone["state"] = "RETURNING"
+                drone["_cached_path"] = []  # Invalidate cached path
 
             # --- LOGIC: STATE MACHINE ---
 
             if drone["state"] == "RETURNING":
                 # Fly towards Van
                 # Simple vector math for direction
-                vec = np.array(current_van_pos) - np.array(drone["pos"])
-                norm = np.linalg.norm(vec)
+                vec_x = current_van_pos[0] - drone["pos"][0]
+                vec_y = current_van_pos[1] - drone["pos"][1]
+                norm = (vec_x * vec_x + vec_y * vec_y) ** 0.5
                 if norm < DRONE_SPEED:
                     drone["pos"] = current_van_pos  # Landed
                     drone["state"] = "CHARGING"
                 else:
-                    step = (vec / norm) * DRONE_SPEED
-                    drone["pos"] = tuple(np.array(drone["pos"]) + step)
+                    scale = DRONE_SPEED / norm
+                    drone["pos"] = (
+                        drone["pos"][0] + vec_x * scale,
+                        drone["pos"][1] + vec_y * scale,
+                    )
 
             elif drone["state"] == "CHARGING":
                 drone["battery"] += 10  # Fast charge simulation
                 drone["pos"] = current_van_pos  # Stuck to van
                 if drone["battery"] >= BATTERY_LIFE:
                     drone["state"] = "COVERING"  # Relaunch!
+                    drone["_cached_path"] = []
 
             elif drone["state"] == "COVERING":
                 # Fly towards assigned Target (Centroid of dirty area)
                 if i < len(targets):
                     target = targets[i]
 
-                    # Navigate using the Mesh (A* Pathfinding)
-                    # Find nearest node in graph to drone and to target
-                    start_node = min(
-                        self.graph.nodes,
-                        key=lambda n: (n[0] - drone["pos"][0]) ** 2
-                        + (n[1] - drone["pos"][1]) ** 2,
-                    )
-                    end_node = min(
-                        self.graph.nodes,
-                        key=lambda n: (n[0] - target[0]) ** 2 + (n[1] - target[1]) ** 2,
-                    )
+                    # Check if we need to recompute the path
+                    # (new target or cached path exhausted)
+                    target_key = (round(target[0], 1), round(target[1], 1))
+                    if (not drone["_cached_path"]
+                            or drone["_cached_target"] != target_key):
+                        # Navigate using the Mesh (A* Pathfinding)
+                        start_node = self._nearest_node(*drone["pos"])
+                        end_node = self._nearest_node(target[0], target[1])
 
-                    try:
-                        # Get next step in path
-                        path = nx.shortest_path(
-                            self.graph, start_node, end_node, weight="weight"
-                        )
-                        # We only move one step (or as far as speed allows)
-                        if len(path) > 1:
-                            # Simplified: Teleport to next node if close, or interpolate
-                            # Ideally, you move along the edges.
-                            next_pos = path[1]  # Step 1
-                            drone["pos"] = next_pos
-                    except nx.NetworkXNoPath:
-                        pass  # Stuck? Stay put.
+                        if start_node and end_node:
+                            try:
+                                path = nx.shortest_path(
+                                    self.graph, start_node, end_node, weight="weight"
+                                )
+                                drone["_cached_path"] = path[1:]  # Skip current node
+                                drone["_cached_target"] = target_key
+                            except nx.NetworkXNoPath:
+                                drone["_cached_path"] = []
+
+                    # Follow the cached path
+                    if drone["_cached_path"]:
+                        drone["pos"] = drone["_cached_path"].pop(0)
 
                 # UPDATE COVERAGE (Burn the heatmap)
-                # Find grid cells within SIGNAL_RADIUS of drone
-                # (In reality, use your Raycast Visibility Polygon here!)
-                # Here we use a simple distance check for speed
                 r, c = self.world_to_grid(drone["pos"][0], drone["pos"][1])
                 rad_cells = int(SIGNAL_RADIUS / self.resolution)
 
