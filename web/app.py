@@ -31,6 +31,9 @@ if "sim_status" not in st.session_state:
 if st.session_state.sim_request is not None:
     req = st.session_state.sim_request
     st.session_state.sim_request = None  # consume the request
+    # Save the intended view so it overrides search after the search logic runs
+    if "view" in req:
+        st.session_state.sim_view = req["view"]
     with st.spinner("Running DPP simulation…"):
         result = run_simulation(req["geojson"], num_drones=req["num_drones"], steps=req["steps"])
     drone_count = len(result.get("drones", []))
@@ -97,6 +100,14 @@ if query:
             '<p style="color:#555;font-size:0.8rem;margin:0;">No results found.</p>',
             unsafe_allow_html=True,
         )
+
+# Apply simulation view AFTER search (so it takes priority over search zoom)
+if "sim_view" in st.session_state and st.session_state.sim_view is not None:
+    sv = st.session_state.sim_view
+    st.session_state.map_lat = sv["lat"]
+    st.session_state.map_lon = sv["lon"]
+    st.session_state.map_zoom = sv["zoom"]
+    st.session_state.sim_view = None
 
 # ── Two-column layout: map (left) + panel (right) ──
 map_col, panel_col = st.columns([4, 1])
@@ -229,10 +240,27 @@ with panel_col:
                         for pt in ring:
                             all_lons.append(pt[0])
                             all_lats.append(pt[1])
+
+                # Calculate zoom from rectangle size
+                sim_view = {}
                 if all_lats:
-                    st.session_state.map_lat = (min(all_lats) + max(all_lats)) / 2
-                    st.session_state.map_lon = (min(all_lons) + max(all_lons)) / 2
-                    st.session_state.map_zoom = 16
+                    sim_view["lat"] = (min(all_lats) + max(all_lats)) / 2
+                    sim_view["lon"] = (min(all_lons) + max(all_lons)) / 2
+                    span = max(max(all_lats) - min(all_lats), max(all_lons) - min(all_lons))
+                    if span < 0.002:
+                        sim_view["zoom"] = 18
+                    elif span < 0.005:
+                        sim_view["zoom"] = 17
+                    elif span < 0.01:
+                        sim_view["zoom"] = 16
+                    elif span < 0.03:
+                        sim_view["zoom"] = 15
+                    elif span < 0.06:
+                        sim_view["zoom"] = 14
+                    elif span < 0.15:
+                        sim_view["zoom"] = 13
+                    else:
+                        sim_view["zoom"] = 12
 
                 # Queue the simulation — it will run at the top of the NEXT rerun,
                 # BEFORE the map renders, so traces appear without a jarring refresh.
@@ -240,6 +268,7 @@ with panel_col:
                     "geojson": geojson,
                     "num_drones": num_drones,
                     "steps": sim_steps,
+                    "view": sim_view,
                 }
                 st.rerun()
         else:
