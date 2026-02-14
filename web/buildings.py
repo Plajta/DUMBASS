@@ -1,5 +1,6 @@
 """Fetch building footprints from OpenStreetMap Overpass API."""
 
+import functools
 import requests
 import geopandas as gpd
 from shapely.geometry import shape, Polygon
@@ -10,15 +11,16 @@ TIMEOUT = 60
 SAFETY_BUFFER = 3.0  # meters – matches DPP/mesh.py
 
 
-def fetch_buildings(south: float, west: float, north: float, east: float) -> list:
+@functools.lru_cache(maxsize=32)
+def fetch_buildings(south: float, west: float, north: float, east: float) -> tuple:
     """Fetch building footprints for a bounding box (WGS84 lat/lon).
 
     Args:
         south, west, north, east: Bounding box in WGS84 degrees.
 
     Returns:
-        List of Shapely polygons in EPSG:3857 (meters), buffered by SAFETY_BUFFER.
-        Returns an empty list if the API fails or no buildings are found.
+        Tuple of Shapely polygons in EPSG:3857 (meters), buffered by SAFETY_BUFFER.
+        Returns an empty tuple if the API fails or no buildings are found.
     """
     query = f"""
     [out:json][timeout:{TIMEOUT}];
@@ -36,13 +38,13 @@ def fetch_buildings(south: float, west: float, north: float, east: float) -> lis
         resp.raise_for_status()
     except requests.RequestException as e:
         print(f"[buildings] Overpass request failed: {e}")
-        return []
+        return ()
 
     data = resp.json()
     elements = data.get("elements", [])
 
     if not elements:
-        return []
+        return ()
 
     # Collect node coordinates
     nodes = {}
@@ -67,11 +69,11 @@ def fetch_buildings(south: float, west: float, north: float, east: float) -> lis
                     continue
 
     if not polygons:
-        return []
+        return ()
 
     # Project to EPSG:3857 (meters) and buffer
     gdf = gpd.GeoDataFrame(geometry=polygons, crs="EPSG:4326")
     gdf = gdf.to_crs(epsg=3857)
-    buffered = gdf.geometry.buffer(SAFETY_BUFFER).tolist()
+    buffered = tuple(gdf.geometry.buffer(SAFETY_BUFFER).tolist())
 
     return buffered
