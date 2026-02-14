@@ -18,6 +18,7 @@
  *   - Every received message is deduped and relayed to all peers.
  */
 
+#include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
 #include "esp_nimble_hci.h"
 #include "esp_random.h"
@@ -64,7 +65,7 @@ static uint16_t server_val_handle; /* our own characteristic handle */
 static uint8_t own_addr_type;
 
 static const char *SENDER_ID = "ESP32-NODE";
-static const char *SENDER_NAME = "ESP32";
+static const char *SENDER_NAME = "A\xc4\x8cR";
 
 /* ── Dedup cache ─────────────────────────────────────────────── */
 #define MSG_ID_LEN 36
@@ -104,6 +105,16 @@ static void write_be64(uint8_t *dst, uint64_t v) {
     v >>= 8;
   }
 }
+
+/* ── Alert message globals (set via USB serial) ─────────────── */
+static char alert_msg[512] =
+    "!!KRIZOVE INFO!! STAV: Vypadek proudu v cele SR. "
+    "OPRAVA: min. 48h. POMOC: Nemocnice u namesti. "
+    "VODA: ZS Majova 10-16h. JIDLO: Market Hlavni (pouze hotovost). "
+    "RADIO: 92.6 FM. ZAKAZ VYCHAZENI: 20:00-06:00.";
+static char alert_uuid[37];
+static uint8_t alert_urgency = 10;
+
 /* Build-time epoch from CMake (regenerated every build via date +%s) */
 #include "build_time.h"
 
@@ -114,6 +125,37 @@ static void init_clock(void) {
   time_offset = BUILD_EPOCH_SEC * 1000LL;
   ESP_LOGI(TAG, "🕐 Build epoch: %lld s → now_ms=%llu",
            (long long)BUILD_EPOCH_SEC, (unsigned long long)(time_offset));
+}
+
+/* ── NVS persistence ─────────────────────────────────────────── */
+static void nvs_save_config(void) {
+  nvs_handle_t h;
+  if (nvs_open("mesh_cfg", NVS_READWRITE, &h) == ESP_OK) {
+    nvs_set_str(h, "alert_msg", alert_msg);
+    nvs_set_i64(h, "time_off", time_offset);
+    nvs_set_u8(h, "urgency", alert_urgency);
+    nvs_commit(h);
+    nvs_close(h);
+    ESP_LOGI(TAG, "💾 Config saved to NVS");
+  }
+}
+
+static void nvs_load_config(void) {
+  nvs_handle_t h;
+  if (nvs_open("mesh_cfg", NVS_READONLY, &h) == ESP_OK) {
+    size_t len = sizeof(alert_msg);
+    if (nvs_get_str(h, "alert_msg", alert_msg, &len) == ESP_OK) {
+      ESP_LOGI(TAG, "💾 Loaded msg from NVS: %.40s...", alert_msg);
+    }
+    int64_t saved_time = 0;
+    if (nvs_get_i64(h, "time_off", &saved_time) == ESP_OK &&
+        saved_time > BUILD_EPOCH_SEC * 1000LL) {
+      time_offset = saved_time;
+      ESP_LOGI(TAG, "💾 Loaded time from NVS: %lld ms", (long long)time_offset);
+    }
+    nvs_get_u8(h, "urgency", &alert_urgency);
+    nvs_close(h);
+  }
 }
 
 static uint64_t now_millis(void) {
@@ -517,18 +559,79 @@ static int gap_event(struct ble_gap_event *e, void *arg) {
   return 0;
 }
 
-/* ── Periodic hello ──────────────────────────────────────────── */
+/* ── USB Serial command handler ─────────────────────────────── */
+static void handle_serial_cmd(const char *cmd) {
+  if (strncmp(cmd, "TIME ", 5) == 0) {
+    int64_t epoch_ms = 0;
+    const char *p = cmd + 5;
+    while (*p >= '0' && *p <= '9') {
+      epoch_ms = epoch_ms * 10 + (*p - '0');
+      p++;
+    }
+    if (epoch_ms > 1577836800000LL) {
+      time_offset = epoch_ms - (int64_t)(esp_timer_get_time() / 1000ULL);
+      ESP_LOGI(TAG, "⏰ Time set via USB: %lld ms (now=%llu)",
+               (long long)epoch_ms, (unsigned long long)now_millis());
+      nvs_save_config();
+    }
+  } else if (strncmp(cmd, "MSG ", 4) == 0) {
+    strncpy(alert_msg, cmd + 4, sizeof(alert_msg) - 1);
+    alert_msg[sizeof(alert_msg) - 1] = '\0';
+    // Generate new UUID for new message content
+    generate_uuid(alert_uuid);
+    ESP_LOGI(TAG, "📝 Message set via USB: %.60s... (UUID=%s)", alert_msg,
+             alert_uuid);
+    nvs_save_config();
+  } else if (strncmp(cmd, "URG ", 4) == 0) {
+    alert_urgency = (uint8_t)atoi(cmd + 4);
+    ESP_LOGI(TAG, "🔴 Urgency set to %d", alert_urgency);
+    nvs_save_config();
+  } else if (strcmp(cmd, "STATUS") == 0) {
+    ESP_LOGI(TAG, "📊 Status: peers=%d msg=%.40s... urg=%d time=%llu",
+             peer_count, alert_msg, alert_urgency,
+             (unsigned long long)now_millis());
+  } else {
+    ESP_LOGW(TAG, "❓ Unknown command: %s", cmd);
+    ESP_LOGI(TAG,
+             "Commands: TIME <epoch_ms> | MSG <text> | URG <0-255> | STATUS");
+  }
+}
+
+static void serial_cmd_task(void *arg) {
+  usb_serial_jtag_driver_config_t cfg = {
+      .rx_buffer_size = 1024,
+      .tx_buffer_size = 1024,
+  };
+  ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
+  ESP_LOGI(TAG, "🔌 USB Serial command interface ready");
+  ESP_LOGI(TAG,
+           "   Commands: TIME <epoch_ms> | MSG <text> | URG <0-255> | STATUS");
+
+  char line[512];
+  int pos = 0;
+
+  while (1) {
+    uint8_t ch;
+    int len = usb_serial_jtag_read_bytes(&ch, 1, pdMS_TO_TICKS(100));
+    if (len > 0) {
+      if (ch == '\n' || ch == '\r') {
+        if (pos > 0) {
+          line[pos] = '\0';
+          handle_serial_cmd(line);
+          pos = 0;
+        }
+      } else if (pos < (int)sizeof(line) - 1) {
+        line[pos++] = (char)ch;
+      }
+    }
+  }
+}
+
+/* ── Periodic alert broadcast ────────────────────────────────── */
 static void send_task(void *arg) {
-  // Generate ONE UUID per boot — same ID for every send so peers dedup,
-  // but a fresh ID after reboot so everyone gets it again.
-  char ALERT_UUID[37];
-  generate_uuid(ALERT_UUID);
-  ESP_LOGI(TAG, "🚨 Alert UUID for this boot: %s", ALERT_UUID);
-  const char *ALERT_TEXT =
-      "!!KRIZOVE INFO!! STAV: Vypadek proudu v cele SR. "
-      "OPRAVA: min. 48h. POMOC: Nemocnice u namesti. "
-      "VODA: ZS Majova 10-16h. JIDLO: Market Hlavni (pouze hotovost). "
-      "RADIO: 92.6 FM. ZAKAZ VYCHAZENI: 20:00-06:00.";
+  // Generate initial UUID at boot
+  generate_uuid(alert_uuid);
+  ESP_LOGI(TAG, "🚨 Alert UUID for this boot: %s", alert_uuid);
 
   vTaskDelay(pdMS_TO_TICKS(5000));
 
@@ -539,19 +642,18 @@ static void send_task(void *arg) {
         ready++;
 
     if (ready > 0) {
-      uint8_t pkt[512]; // Increased buffer for long text
-      // Use fixed UUID, urgency 10 (Critical/Red)
-      int len = build_packet(ALERT_TEXT, 10, ALERT_UUID, pkt, sizeof(pkt));
+      uint8_t pkt[512];
+      int len =
+          build_packet(alert_msg, alert_urgency, alert_uuid, pkt, sizeof(pkt));
       if (len > 0) {
-        ESP_LOGI(TAG, "📤 Sending Critical Alert → %d ready peers (ts=%llu)",
-                 ready, (unsigned long long)now_millis());
+        ESP_LOGI(TAG, "📤 Alert → %d peers (ts=%llu)", ready,
+                 (unsigned long long)now_millis());
         relay_to_peers(pkt, len);
       }
     } else {
-      ESP_LOGI(TAG, "⏳ peers=%d ready=%d (waiting to send alert)", peer_count,
-               ready);
+      ESP_LOGI(TAG, "⏳ peers=%d ready=%d", peer_count, ready);
     }
-    vTaskDelay(pdMS_TO_TICKS(5000)); // Repeat every 5 seconds
+    vTaskDelay(pdMS_TO_TICKS(5000));
   }
 }
 
@@ -582,6 +684,7 @@ static void host_task(void *p) {
 void app_main(void) {
   init_clock();
   nvs_flash_init();
+  nvs_load_config();
   nimble_port_init();
   ble_svc_gap_init();
   ble_svc_gatt_init();
@@ -590,4 +693,5 @@ void app_main(void) {
   ble_hs_cfg.sync_cb = on_sync;
   nimble_port_freertos_init(host_task);
   xTaskCreate(send_task, "mesh_tx", 4096, NULL, 5, NULL);
+  xTaskCreate(serial_cmd_task, "usb_cmd", 4096, NULL, 3, NULL);
 }
